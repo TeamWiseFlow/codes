@@ -1,0 +1,5 @@
+node_modules/
+*.log
+state.json
+.env
+.smoke-perm-target/
