@@ -1,0 +1,10 @@
+{
+  "name": "dsh-feishu",
+  "version": "0.1.0",
+  "description": "Feishu bots ⇄ DeepSeek Harness over the ACP stdio profile",
+  "type": "module",
+  "private": true,
+  "scripts": { "start": "node feishu-dsh-bridge.mjs", "test:perm": "node smoke3-perm.mjs" },
+  "dependencies": { "@larksuiteoapi/node-sdk": "1.72.0" },
+  "engines": { "node": ">=20" }
+}

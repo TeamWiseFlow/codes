@@ -1,0 +1,9 @@
+{
+  "name": "dsh-feishu-steer",
+  "version": "0.1.0",
+  "description": "Sidecar: steer a running DSH agent from the Feishu bridge over a unix socket",
+  "type": "module",
+  "main": "index.js",
+  "exports": "./index.js",
+  "private": true
+}

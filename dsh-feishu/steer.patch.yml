@@ -1,0 +1,9 @@
+# Mounted by the Feishu bridge as a third --patch overlay on the acp profile.
+# The sidecar plugin lets the bridge inject a message into the NEXT STEP of a
+# running turn (agent.steer), which ACP's session/prompt does not allow.
+
+- insert:
+    - id: feishu-steer
+      name: /home/dsw/codes/dsh-feishu/steer-plugin/index.js
+      config:
+        socketPath: /home/dsw/.dsh-feishu/steer.sock
