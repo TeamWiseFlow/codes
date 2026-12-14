@@ -18,5 +18,6 @@
   },
   "allowedChats": [],
   "disabledGroupChats": [],
-  "groupRequireMention": true
+  "groupRequireMention": true,
+  "askTimeoutMs": 600000
 }

@@ -130,6 +130,21 @@ bash ~/osbi-net/client/scripts/deepseek-harness/deploy-dsh-feishu.sh
 卡片 JSON 使用 2.0：按钮直接放在 `body.elements`，点击回传数据放在 `behaviors`，
 不能再使用 1.0 的 `tag: action` 容器（否则 Feishu 返回 230099/200861）。
 
+### ask_user_question（机器人提问）
+
+`dsh-acp` 只把审批请求转成 ACP 的 `session/request_permission`；`ask_user_question`
+走的是 `user-questions/request` waterfall，Web profile 默认交给浏览器，飞书会话因此
+会一直等待。现在侧车插件以 `prepend` 注册一个更靠前的 answerer，**只接管 bridge
+绑定过的会话**（飞书会话），浏览器会话不受影响：
+
+- 插件通过 steer socket 推送 `{type: 'ask', askId, questions}`；bridge 发一张“❓ 需要你的回答”卡片。
+- 有选项：点按钮即作答；多选先点选再点“确认选择”。无选项：直接回复文字。
+- 提问期间，该会话的下一条普通消息视为答案（不会并入轮次）；`/stop` 等命令照常。
+- 多个问题依次显示在同一张卡片上，完成后卡片变为回答汇总。
+- 超过 `askTimeoutMs`（默认 10 分钟，`0` 为一直等）未作答，按“跳过”提交，模型按
+  自身约定继续；`/stop` 取消轮次时卡片显示“问题已取消”。
+- 侧车连接断开（DSH 重启）时，未答问题按跳过处理，连接恢复后自动重新绑定。
+
 ## 运维
 
 ```sh
@@ -165,7 +180,7 @@ node acp-probe.mjs <dsh-bin> <dsh-feishu.patch.yml> <cwd> "hi"  # 不经飞书�
 | `feishu-dsh-bridge.mjs` | 主程序：ACP 客户端、飞书路由、会话/队列/卡片 |
 | `conversations.mjs`、`notices.mjs` | 群聊背景、项目绑定、回执过滤 |
 | `bridge.test.mjs` | 离线进程级回归 |
-| `steer-plugin/index.js` | unix socket 侧车：对运行中的 agent 调 `steer()` 并去重 |
+| `steer-plugin/index.js` | unix socket 侧车：对运行中的 agent 调 `steer()` 并去重；接管已绑定会话的 `ask_user_question` |
 | `standard-preset.mjs` | 托管 overlay 挂载：为 ACP 根会话显式 mount `standard` preset |
 | `acp-probe.mjs` | 不经飞书的 ACP 探针 |
 | `config.example.json` | 配置模板 |

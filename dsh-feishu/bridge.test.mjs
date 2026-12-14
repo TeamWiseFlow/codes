@@ -75,7 +75,9 @@ async function fakeDsh() {
   const registry = fs.existsSync(registryPath) ? JSON.parse(fs.readFileSync(registryPath)) : {};
   const agents = new Map();
   const permissions = new Map();
+  const asks = new Map();
   const disposers = [];
+  let controlListeners = null;
   const update = (sessionId, update) => write({ method: 'session/update', params: { sessionId, update } });
   const modelOptions = (value = 'initial') => [{ id: 'model', currentValue: value, options: [{ value: 'initial', name: 'Initial' }, { value: 'other', name: 'Other' }] }];
   function agentFor(sessionId) {
@@ -106,7 +108,9 @@ async function fakeDsh() {
   }
   if (options.sidecar !== false) {
     const { apply } = await import(pathToFileURL(process.env.DSH_FEISHU_STEER_PLUGIN));
-    apply({ agents, on: (name, callback) => disposers.push(callback), logger: { info() {}, warn() {} } }, { socketPath: process.env.DSH_FEISHU_STEER_SOCKET });
+    const listeners = {};
+    apply({ agents, on: (name, callback, opts) => { (listeners[name] ??= []).push({ callback, opts }); disposers.push(callback); }, logger: { info() {}, warn() {} } }, { socketPath: process.env.DSH_FEISHU_STEER_SOCKET });
+    controlListeners = listeners;
   }
   let controlPosition = fs.statSync(process.env.TEST_CONTROL).size;
   setInterval(() => {
@@ -119,6 +123,17 @@ async function fakeDsh() {
       if (control.op === 'idle') agents.get(control.sessionId).status = 'idle';
       if (control.op === 'crash') process.exit(7);
       trace({ method: `_control_${control.op}`, sessionId: control.sessionId });
+      // Drive the plugin's user-questions answerer the way DSH's waterfall would.
+      if (control.op === 'ask') {
+        const entry = controlListeners['user-questions/request']?.[0];
+        if (!entry) { trace({ method: '_askResult', sessionId: control.sessionId, value: 'NO_LISTENER' }); continue; }
+        const controller = new AbortController();
+        asks.set(control.sessionId, controller);
+        Promise.resolve()
+          .then(() => entry.callback.call({}, { questions: control.questions, agent: { session: { id: control.sessionId } }, signal: controller.signal }, () => 'NEXT'))
+          .then((value) => trace({ method: '_askResult', sessionId: control.sessionId, value, prepend: entry.opts?.prepend === true }), (error) => trace({ method: '_askResult', sessionId: control.sessionId, error: error.code || error.message }));
+      }
+      if (control.op === 'abort-ask') asks.get(control.sessionId)?.abort();
     }
   }, 10);
   process.on('SIGTERM', () => { for (const dispose of disposers) dispose(); process.exit(0); });
@@ -294,14 +309,22 @@ async function startBridge(t, options = {}) {
       if (child.exitCode !== null) assert.fail(`Bridge exited\n${stderr}`);
       await pause(10);
     }
-    assert.fail(`Timed out\n${stderr}\n${JSON.stringify(events.slice(-8))}`);
+    assert.fail(`Timed out\n${stderr}\n${JSON.stringify(events.slice(-8))}\ntraces: ${JSON.stringify(traces().slice(-6))}`);
   };
   const message = (text, extra = {}, project = 'a') => child.stdin.write(JSON.stringify({ project, message: { content: text, ...extra } }) + '\n');
-  const control = (op, sessionId) => fs.appendFileSync(controlFile, JSON.stringify({ op, sessionId }) + '\n');
+  const control = (op, sessionId, extra = {}) => fs.appendFileSync(controlFile, JSON.stringify({ op, sessionId, ...extra }) + '\n');
   const prompts = () => traces().filter((trace) => trace.method === 'session/prompt');
+  const askResults = () => traces().filter((trace) => trace.method === '_askResult');
+  const askCards = () => events.filter((event) => event.type === 'send' && /需要你的回答/.test(cardText(event)));
+  const click = (event, matcher) => {
+    const button = (event.card || event.input.card).body.elements.find((element) => element.tag === 'button' && matcher(element));
+    assert.ok(button, 'button not found on card');
+    child.stdin.write(JSON.stringify({ type: 'action', project: 'a', event: { messageId: event.messageId, action: { value: button.behaviors[0].value } } }) + '\n');
+    return button;
+  };
   const finalCards = () => events.filter((event) => event.type === 'update' && event.card.body.elements.length === 1);
   await wait(() => events.filter((event) => event.type === 'connected').length === 2);
-  return { directory, child, events, traces, wait, message, control, prompts, finalCards };
+  return { directory, child, events, traces, wait, message, control, prompts, finalCards, askResults, askCards, click, logs: () => stderr };
 }
 // A concurrent append may expose an unfinished final JSONL record.
 function parseTrace(text) {
@@ -309,6 +332,7 @@ function parseTrace(text) {
 }
 
 const cardText = (event) => event.card?.body.elements[0].content || event.input?.card?.body.elements[0].content || event.input?.text || '';
+const buttonText = (event, text) => (event.card?.body.elements || event.input?.card?.body.elements || []).some((element) => element.tag === 'button' && element.text.content === text);
 
 test('trace polling waits for complete JSONL records and rejects malformed completed records', () => {
   const first = { method: 'initialize' };
@@ -628,6 +652,91 @@ test('permission cards use ACP option IDs and stop buttons work without event ch
   h.child.stdin.write(JSON.stringify({ type: 'action', event: { messageId: progress.messageId, action: { value: stop.behaviors[0].value } } }) + '\n');
   await h.wait(() => h.events.find((event) => /已发送停止信号/.test(cardText(event))));
   await h.wait(() => h.finalCards().find((event) => cardText(event) === '⚡ 已停止'));
+});
+
+test('ask_user_question cards answer bound sessions through buttons and keep other sessions for the Web UI', async (t) => {
+  const h = await startBridge(t);
+  h.message('ASK');
+  const { sessionId } = (await h.wait(() => h.prompts()[0])).params;
+  // The sidecar link may still be reconnecting after DSH started; the plugin
+  // acknowledges the replayed binding before it will route any question.
+  const bound = (id) => h.wait(() => h.logs().includes(`[sidecar] bound ${id}`));
+  await bound(sessionId);
+  // A session the bridge never bound falls through to the next answerer.
+  h.control('ask', 'session-unbound', { questions: [{ id: 'q', question: '?' }] });
+  await h.wait(() => h.askResults().find((result) => result.sessionId === 'session-unbound' && result.value === 'NEXT'));
+  const multi = { id: 'm', question: 'Pick tools', multiSelect: true, options: [{ label: 'bash' }, { label: 'read' }, { label: 'edit' }] };
+  const choice = { id: 'c', header: 'Confirm', question: 'Deploy now?', options: [{ label: 'Yes (Recommended)' }, { label: 'No' }] };
+  h.control('ask', sessionId, { questions: [multi, choice] });
+  const first = await h.wait(() => h.askCards()[0]);
+  assert.match(cardText(first), /需要你的回答（1\/2）/);
+  assert.match(cardText(first), /Pick tools/);
+  // Multi-select toggles until confirmed; a stale question id is ignored.
+  h.click(first, (button) => button.text.content === 'bash');
+  const toggled = await h.wait(() => h.events.filter((event) => event.type === 'update' && buttonText(event, '✅ bash')).at(-1));
+  assert.equal(buttonText(toggled, '✅ read'), false);
+  h.click(toggled, (button) => button.text.content === 'read');
+  const picked = await h.wait(() => h.events.filter((event) => event.type === 'update' && buttonText(event, '✅ read')).at(-1));
+  const submitted = h.click(picked, (button) => /确认选择/.test(button.text.content));
+  assert.equal(submitted.behaviors[0].value.action, 'ask-submit');
+  const second = await h.wait(() => h.events.filter((event) => event.type === 'update' && /需要你的回答（2\/2）/.test(cardText(event))).at(-1));
+  h.click(second, (button) => button.text.content === 'Yes (Recommended)');
+  const result = await h.wait(() => h.askResults().find((result) => result.sessionId === sessionId && result.value?.answers));
+  assert.equal(result.prepend, true);
+  assert.deepEqual(result.value, { answers: [
+    { id: 'm', selected: ['bash', 'read'] },
+    { id: 'c', selected: ['Yes (Recommended)'] },
+  ] });
+  const summary = await h.wait(() => h.events.find((event) => event.type === 'update' && /✅ 已回答/.test(cardText(event)) && /“?bash、read”?/.test(cardText(event))));
+  assert.doesNotMatch(cardText(summary), /需要你的回答/);
+  h.control('finish', sessionId);
+  await h.wait(() => h.finalCards()[0]);
+  // A late click on the settled card changes nothing.
+  const askId = first.input.card.body.elements.find((element) => element.tag === 'button').behaviors[0].value.id;
+  h.child.stdin.write(JSON.stringify({ type: 'action', project: 'a', event: { messageId: summary.messageId, action: { value: { action: 'ask', id: askId, q: 'm', opt: 'edit' } } } }) + '\n');
+  await pause(100);
+  assert.equal(h.askResults().filter((result) => result.sessionId === sessionId && result.value?.answers).length, 1);
+  assert.ok(!h.events.some((event) => event.type === 'update' && buttonText(event, '✅ edit')));
+});
+
+test('a plain reply answers an optionless question instead of steering the agent', async (t) => {
+  const h = await startBridge(t);
+  h.message('ASK');
+  const { sessionId } = (await h.wait(() => h.prompts()[0])).params;
+  await h.wait(() => h.logs().includes(`[sidecar] bound ${sessionId}`));
+  h.control('ask', sessionId, { questions: [{ id: 'n', question: 'Which branch?' }, { id: 'o', question: 'Env?', options: [{ label: 'prod' }, { label: 'dev' }] }] });
+  await h.wait(() => h.askCards()[0]);
+  h.message('feature/ask');
+  await h.wait(() => h.events.filter((event) => event.type === 'update' && /需要你的回答（2\/2）/.test(cardText(event))).at(-1));
+  // The first reply was consumed as an answer, not steered into the turn.
+  assert.ok(!h.traces().some((trace) => trace.method === '_steer' && trace.text.includes('feature/ask')));
+  // A later message typed while the second question is open is still its answer.
+  h.message('prod-or-dev');
+  const result = await h.wait(() => h.askResults().find((result) => result.sessionId === sessionId && result.value?.answers));
+  assert.deepEqual(result.value, { answers: [{ id: 'n', selected: [], custom: 'feature/ask' }, { id: 'o', selected: [], custom: 'prod-or-dev' }] });
+});
+
+test('unanswered questions time out as skipped and a cancelled turn closes its card', async (t) => {
+  const h = await startBridge(t, { config: { askTimeoutMs: 400 } });
+  h.message('ASK');
+  const { sessionId } = (await h.wait(() => h.prompts()[0])).params;
+  await h.wait(() => h.logs().includes(`[sidecar] bound ${sessionId}`));
+  h.control('ask', sessionId, { questions: [{ id: 't', question: 'Waiting?', options: [{ label: 'Yes' }] }] });
+  await h.wait(() => h.askCards()[0]);
+  await h.wait(() => h.events.find((event) => event.type === 'update' && /已自动跳过/.test(cardText(event))));
+  assert.deepEqual(h.askResults().find((result) => result.sessionId === sessionId).value, { answers: [{ id: 't', selected: [] }] });
+  h.control('ask', sessionId, { questions: [{ id: 'a', question: 'Again?' }] });
+  await h.wait(() => h.events.filter((event) => event.type === 'send' && /需要你的回答/.test(cardText(event))).length === 2);
+  h.control('abort-ask', sessionId);
+  await h.wait(() => h.events.find((event) => event.type === 'update' && /问题已取消/.test(cardText(event))));
+  await h.wait(() => h.askResults().filter((result) => result.sessionId === sessionId && result.error === 'ASK_ABORTED').length === 1);
+  // Cancelling the question leaves the turn running; it ends normally afterwards.
+  h.control('finish', sessionId);
+  await h.wait(() => h.finalCards().find((event) => cardText(event) === 'ASK'));
+  h.message('after-ask');
+  await h.wait(() => h.prompts().length === 2);
+  h.control('finish', sessionId);
+  await h.wait(() => h.finalCards().find((event) => cardText(event) === 'after-ask'));
 });
 
 test('initialization timeouts release busy state and permit retry', async (t) => {

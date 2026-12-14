@@ -11,6 +11,7 @@
  *   dsh --profile web ─────stdio┘   Web UI + every Feishu chat in one process
  *
  * Commands (in chat): /new /stop /status /model /cwd /help /sessions
+ * Cards: progress + stop, permission, ask_user_question (buttons or a text reply)
  * Config: ~/.dsh-feishu/config.json  (see config.example.json)
  * State:  ~/.dsh-feishu/state.json   (chat → sessionId map)
  */
@@ -58,6 +59,9 @@ const DEFAULTS = {
   groupRequireMention: true,
   disabledGroupChats: [],
   requestTimeoutMs: 30000,
+  // ask_user_question cards: auto-skip an unanswered question after this long.
+  // 0 waits for as long as the turn runs (the DSH default).
+  askTimeoutMs: 10 * 60_000,
 };
 const untildify = (p) => String(p).replace(/^~(?=$|\/)/, os.homedir());
 function loadConfig() {
@@ -82,6 +86,7 @@ function loadConfig() {
   cfg.groupMessagesPath = untildify(cfg.groupMessagesPath || path.join(path.dirname(CONFIG_PATH), 'group-messages.json'));
   cfg.noticesPath = untildify(cfg.noticesPath || path.join(path.dirname(CONFIG_PATH), 'notices.json'));
   if (!Number.isFinite(cfg.requestTimeoutMs) || cfg.requestTimeoutMs <= 0) die('requestTimeoutMs must be positive');
+  if (!Number.isFinite(cfg.askTimeoutMs) || cfg.askTimeoutMs < 0) die('askTimeoutMs must be zero or positive');
   for (const k of ['dshBin', 'patch', 'steerSocket']) cfg[k] = untildify(cfg[k]);
   return cfg;
 }
@@ -274,7 +279,7 @@ class Sessions {
   async reset(chatId, keepBinding = false) {
     await this.opening.get(chatId)?.catch(() => {});
     const s = this.map.get(chatId);
-    if (s) { try { await this.acp.request('session/close', { sessionId: s.id }, 5000); } catch {} this.map.delete(chatId); }
+    if (s) { try { await this.acp.request('session/close', { sessionId: s.id }, 5000); } catch {} this.map.delete(chatId); sidecar?.unbind(s.id); }
     if (keepBinding) { if (STATE.data[chatId]) { delete STATE.data[chatId].sessionId; delete STATE.data[chatId].at; STATE.save(); } }
     else unbind(chatId);
   }
@@ -369,6 +374,58 @@ function permissionCard(p) {
 // because card actions do not carry the chat reliably in all SDK versions.
 const progressCard = (chatId, text) => mdCard(text, [btn('⏹ 停止', { action: 'stop', chat: chatId }, 'danger')]);
 
+// ─── sidecar link (steer socket, kept open) ───────────────────────
+// The steer helper opens a short connection per request. Questions need the
+// reverse direction, so this client holds one connection open; the plugin
+// pushes `ask` frames on it and drops the session bindings when it closes.
+class Sidecar {
+  constructor(onEvent) {
+    this.socket = null;
+    this.stopped = false;
+    this.onEvent = onEvent;
+    this.bindings = new Set(); // sessionIds whose questions the chat answers
+  }
+  start() { this._connect(); }
+  send(payload) {
+    if (!this.socket?.writable) return false;
+    this.socket.write(JSON.stringify(payload) + '\n');
+    return true;
+  }
+  // Bindings live in the plugin and die with the connection, so remember
+  // them here and replay after a reconnect (or once DSH has started).
+  bind(sessionId) { this.bindings.add(sessionId); this.send({ type: 'bind', sessionId }); }
+  unbind(sessionId) { this.bindings.delete(sessionId); }
+  stop() { this.stopped = true; this.socket?.destroy(); }
+  _connect() {
+    if (this.stopped) return;
+    const socket = net.connect(cfg.steerSocket);
+    socket.setEncoding('utf8');
+    let buffer = '';
+    socket.on('connect', () => {
+      this.socket = socket;
+      for (const sessionId of this.bindings) this.send({ type: 'bind', sessionId });
+    });
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      let end;
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+        let frame; try { frame = JSON.parse(line); } catch { continue; }
+        if (frame?.type) { try { this.onEvent?.(frame); } catch (e) { log('[ask] handler error', e.stack || e.message); } }
+        else if (frame?.mode === 'bind') log('[sidecar] bound', frame.sessionId);
+      }
+    });
+    // ECONNREFUSED/ENOENT while DSH is down are expected and retried quietly.
+    socket.on('error', () => {});
+    socket.on('close', () => {
+      if (this.socket === socket) this.socket = null;
+      this.onEvent?.({ type: 'sidecar:down' });
+      setTimeout(() => this._connect(), 500).unref?.();
+    });
+  }
+}
+const skipped = (question) => ({ id: question.id, selected: [] });
+
 // ─── bridge wiring ────────────────────────────────────────────────
 const acp = new Acp();
 const channels = new Map(); // alias → LarkChannel, filled in main
@@ -428,6 +485,142 @@ acp.on({
   onExit() { sess.map.clear(); },
 });
 
+// ─── ask_user_question cards ──────────────────────────────────────
+// One open question batch per card. A chat's asks are serialised: the first
+// is presented, later ones wait (parallel tool calls can ask concurrently).
+const asks = new Map(); // askId → ask
+function askCard(ask) {
+  const question = ask.questions[ask.index];
+  const picked = ask.selected[question.id] || [];
+  const text = [
+    `**❓ 需要你的回答${ask.questions.length > 1 ? `（${ask.index + 1}/${ask.questions.length}）` : ''}**`,
+    question.header ? `**${question.header}**` : '',
+    question.question,
+    question.detail ? `\n${trunc(question.detail, 1500)}` : '',
+    question.options?.length ? '' : '\n（无选项：请直接回复消息作答）',
+  ].filter(Boolean).join('\n');
+  const buttons = (question.options || []).map((option) =>
+    btn(`${picked.includes(option.label) ? '✅ ' : ''}${option.label}`, { action: 'ask', id: ask.askId, q: question.id, opt: option.label }));
+  if (question.multiSelect && buttons.length) buttons.push(btn('✅ 确认选择', { action: 'ask-submit', id: ask.askId, q: question.id }, 'primary'));
+  buttons.push(btn('跳过', { action: 'ask', id: ask.askId, q: question.id, skip: true }, 'danger'));
+  return mdCard(text, buttons);
+}
+const answerText = (answer) => !answer.selected.length && !answer.custom ? '（已跳过）'
+  : [...answer.selected, ...(answer.custom ? [`“${answer.custom}”`] : [])].join('、');
+function askSummary(ask, prefix) {
+  return mdCard([prefix, ...ask.questions.map((question) => `- ${trunc(question.question, 60)}: ${answerText(ask.answers[question.id] || skipped(question))}`)].join('\n'));
+}
+function updateAskCard(ask, card) {
+  if (!ask.cardMsgId) return;
+  void updateCardSafely(ask.channel, ask.cardMsgId, card, 'ask').then((ok) => { if (!ok) ask.cardMsgId = null; });
+}
+// A settled card no longer takes answers, so its timeout is dropped with it.
+function settleAskCard(ask, card) {
+  clearTimeout(ask.timer);
+  updateAskCard(ask, card);
+}
+function removeAsk(ask) {
+  clearTimeout(ask.timer);
+  asks.delete(ask.askId);
+  const list = ask.st.asks;
+  if (list) { const at = list.indexOf(ask); if (at >= 0) list.splice(at, 1); }
+}
+// Submit the batch: every question must have an answer by now.
+function submitAsk(ask, prefix) {
+  const answers = ask.questions.map((question) => ask.answers[question.id] || skipped(question));
+  removeAsk(ask);
+  settleAskCard(ask, askSummary({ ...ask, answers: Object.fromEntries(answers.map((a) => [a.id, a])) }, prefix));
+  log('[ask] answered', ask.key, JSON.stringify(answers));
+  sidecar.send({ type: 'ask:answer', askId: ask.askId, answers });
+  presentNextAsk(ask.st);
+}
+function advanceAsk(ask, answer) {
+  if (answer) ask.answers[ask.questions[ask.index].id] = answer;
+  ask.index++;
+  if (ask.index < ask.questions.length) {
+    updateAskCard(ask, askCard(ask));
+    return;
+  }
+  submitAsk(ask, '✅ 已回答');
+}
+function presentAsk(ask) {
+  const { channel, chatId } = ask;
+  if (cfg.askTimeoutMs > 0) {
+    ask.timer = setTimeout(() => {
+      if (!asks.has(ask.askId)) return;
+      log('[ask] timeout', ask.key);
+      submitAsk(ask, '⏱ 未作答，已自动跳过。');
+    }, cfg.askTimeoutMs);
+    ask.timer.unref?.();
+  }
+  send(channel, chatId, askCard(ask), ask.st.messageId).then((r) => { if (r?.cardSent && asks.has(ask.askId)) ask.cardMsgId = r.messageId; }).catch((e) => {
+    log('[ask] send failed', e.message);
+    // No card: the chat can still answer in plain text, so keep waiting.
+  });
+}
+function presentNextAsk(st) {
+  const next = st.asks?.[0];
+  if (next && !st.cancelled) presentAsk(next);
+}
+function onSidecarEvent(frame) {
+  if (frame.type === 'ask') {
+    const key = keyForSession(frame.sessionId);
+    const st = sessions.get(key);
+    const questions = Array.isArray(frame.questions) ? frame.questions : [];
+    // Nothing to present it to: skip so the model continues instead of hanging.
+    if (!st || st.cancelled || !questions.length || !channelFor(key)) {
+      sidecar.send({ type: 'ask:answer', askId: frame.askId, answers: questions.map(skipped) });
+      return;
+    }
+    const ask = { askId: frame.askId, key, st, questions, answers: {}, selected: {}, index: 0,
+      channel: channelFor(key), chatId: STATE.data[key].chatId, cardMsgId: null, timer: null };
+    (st.asks ??= []).push(ask);
+    asks.set(ask.askId, ask);
+    log('[ask] presented', key, questions.length);
+    if (st.asks[0] === ask) presentAsk(ask);
+  } else if (frame.type === 'ask:end') {
+    const ask = asks.get(frame.askId);
+    if (!ask) return;
+    removeAsk(ask);
+    settleAskCard(ask, mdCard('⚡ 问题已取消。'));
+    presentNextAsk(ask.st);
+  } else if (frame.type === 'sidecar:down') {
+    // The plugin skips everything it held; our cards must stop waiting too.
+    for (const ask of [...asks.values()]) {
+      removeAsk(ask);
+      settleAskCard(ask, mdCard('（桥接已断开，问题已跳过）'));
+    }
+  }
+}
+const sidecar = new Sidecar(onSidecarEvent);
+sidecar.start();
+// A plain chat message answers the current question of the chat's active ask.
+async function answerAskWithText(ask, text) {
+  const question = ask.questions[ask.index];
+  const label = (question.options || []).find((option) => option.label === text)?.label;
+  const answer = label ? { id: question.id, selected: [label] } : { id: question.id, selected: [], custom: text };
+  advanceAsk(ask, answer);
+}
+function pendingAskFor(key) { return sessions.get(key)?.asks?.[0] || null; }
+async function onAskAction(channel, project, value) {
+  const ask = asks.get(value.id);
+  if (!ask || STATE.data[ask.key]?.project !== project.alias) return;
+  const question = ask.questions[ask.index];
+  if (question.id !== value.q) return; // a click on a question already answered
+  if (value.skip) return advanceAsk(ask, skipped(question));
+  if (value.action === 'ask-submit') {
+    const picked = ask.selected[question.id] || [];
+    if (picked.length) advanceAsk(ask, { id: question.id, selected: picked });
+    return;
+  }
+  if (typeof value.opt !== 'string' || !question.options?.some((option) => option.label === value.opt)) return;
+  if (!question.multiSelect) return advanceAsk(ask, { id: question.id, selected: [value.opt] });
+  // Multi-select toggles labels until the user confirms.
+  const picked = ask.selected[question.id] || [];
+  ask.selected[question.id] = picked.includes(value.opt) ? picked.filter((label) => label !== value.opt) : [...picked, value.opt];
+  if (ask.cardMsgId) updateAskCard(ask, askCard(ask));
+}
+
 
 // ─── chat → project routing ──────────────────────────────────────
 // Each project has its own bot; a chat is served by the project whose bot
@@ -442,6 +635,8 @@ async function runTurn(entry, st) {
   if (st.cancelled || entry.generation !== runtime.generation) return;
   st.sessionId = s.id;
   sessions.set(key, st);
+  // Let the sidecar route this session's ask_user_question to the chat.
+  sidecar.bind(s.id);
   try {
     const first = await send(channel, chatId, progressCard(key, '💭 正在思考…'), messageId);
     // A text fallback has no card to update later; remember that and send the
@@ -513,6 +708,8 @@ async function runTurn(entry, st) {
     st.promptStarted = false;
     st.pendingPerm?.reply(CANCELLED);
     st.pendingPerm = null;
+    // The turn is over, so no card can take an answer any more.
+    for (const ask of [...(st.asks || [])]) { removeAsk(ask); settleAskCard(ask, mdCard('（任务已结束）')); }
     sessions.delete(key);
   }
 }
@@ -526,6 +723,7 @@ const HELP = `**DSH 飞书桥接**
 /sessions — 列出可恢复的会话
 /help — 本帮助
 处理期间的新消息默认并入当前回复，无法并入时按接收顺序排队。
+机器人提问时，点卡片按钮或直接回复文字作答；处理中的群聊消息需 @机器人。
 群聊普通消息需 @机器人，其他消息作为背景积累，管理命令可直接发送。`;
 
 const COMMANDS = new Set(['/new', '/reset', '/clear', '/stop', '/interrupt', '/status', '/model', '/cwd', '/sessions', '/help', '/?']);
@@ -540,7 +738,7 @@ async function handleCommand(entry) {
       const runtime = runtimeFor(key);
       const st = runtime.current;
       const model = sess.get(key)?.configOptions?.find((option) => option.id === 'model')?.currentValue;
-      return reply(`**状态**\n项目: \`${STATE.data[key].project}\`\n会话: \`${sessionOf(key) || '(未创建)'}\`\n工作目录: \`${projectCwd(key)}\`\n模型: \`${model || DEFAULT_MODEL_LABEL}\`\n${st ? `▶ 运行中 · 工具调用 ${st.toolCount} 次 · 已并入 ${st.steered} 条消息` : '⏸ 空闲'}\n排队请求: ${queue.get(key)?.length || 0} · 群背景: ${groupMessages.count(key)}`);
+      return reply(`**状态**\n项目: \`${STATE.data[key].project}\`\n会话: \`${sessionOf(key) || '(未创建)'}\`\n工作目录: \`${projectCwd(key)}\`\n模型: \`${model || DEFAULT_MODEL_LABEL}\`\n${st ? `▶ 运行中 · 工具调用 ${st.toolCount} 次 · 已并入 ${st.steered} 条消息${st.asks?.length ? ' · ❓ 等待回答' : ''}` : '⏸ 空闲'}\n排队请求: ${queue.get(key)?.length || 0} · 群背景: ${groupMessages.count(key)}`);
     }
     case '/new': case '/reset': case '/clear':
       await resetConversation(key, projectCwd(key), entry.resetPrepared);
@@ -693,7 +891,7 @@ async function drainQueue(key) {
   const st = {
     text: '', toolCount: 0, tools: new Map(), steered: 0, startedAt: Date.now(),
     messageId: entry.messageId, sessionId: null, promptStarted: false, cancelled: false, submitted: false,
-    cardMsgId: null, cardBroken: false,
+    cardMsgId: null, cardBroken: false, asks: [],
   };
   runtime.current = st;
   st.done = (async () => {
@@ -723,7 +921,7 @@ async function onMessage(channel, project, msg) {
   if (shuttingDown || !chatId || !messageId || !['group', 'p2p'].includes(chatType)) return;
   if (isOwnMessage(msg, channel.botIdentity) || notices.isNotice(msg)) return;
   if (cfg.allowedChats.length && !cfg.allowedChats.includes(chatId)) return;
-  if (chatType === 'group' && !groupAllowed(project, chatId)) return;
+    if (chatType === 'group' && !groupAllowed(project, chatId)) return;
   const key = conversationKey(project.alias, chatType, chatId);
   const runtime = runtimeFor(key);
   // Preserve old chatId-keyed bindings only for their original bot.
@@ -742,6 +940,14 @@ async function onMessage(channel, project, msg) {
   const isGroup = chatType === 'group';
   if (isGroup && cfg.groupRequireMention && !mentioned && !control && !text.startsWith('/')) {
     groupMessages.append(key, groupMessageRecord(msg));
+    return;
+  }
+  // While a question is open, the next ordinary message is its answer.
+  const ask = pendingAskFor(key);
+  const answer = text.replace(/@_user_\d+/g, '').trim();
+  if (ask && answer && !control && !msg.resources?.length) {
+    await answerAskWithText(ask, answer);
+    await drainQueue(key);
     return;
   }
   const entry = { key, channel, chatId, messageId, project, text, groupRecords: [], generation: runtime.generation, requestId: randomUUID() };
@@ -799,6 +1005,8 @@ async function onCardAction(channel, project, evt) {
     st.pendingPerm.reply({ outcome: 'selected', optionId: value.opt });
     st.pendingPerm = null;
     await updateCardSafely(channel, evt.messageId, mdCard(option.kind?.startsWith('allow') ? '✅ 已允许' : '❌ 已拒绝'), 'perm');
+  } else if (value.action === 'ask' || value.action === 'ask-submit') {
+    await onAskAction(channel, project, value);
   }
 }
 
@@ -837,6 +1045,7 @@ async function shutdown() {
   shuttingDown = true;
   log('[ok] shutting down');
   STATE.save();
+  sidecar.stop();
   await acp.stop().catch(() => {});
   for (const channel of channels.values()) await channel.disconnect().catch(() => {});
   process.exit(0);
