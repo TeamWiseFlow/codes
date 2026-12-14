@@ -31,6 +31,7 @@ jobs:
         node --check bridge.mjs
         node --check conversations.mjs
         node --check notices.mjs
+        node --check interactions.mjs
 
     - name: Tests and self-test
       working-directory: bridge

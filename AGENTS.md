@@ -2,6 +2,8 @@
 
 Feishu-Codex Bridge: 将飞书机器人连接到 OpenAI 开源的 Codex CLI（`codex app-server`），通过飞书消息直接操控服务器上的 Codex 子进程。每个群聊/私聊会话一个 `codex app-server` 子进程，走 JSON-RPC 2.0 over stdio（JSONL 分帧）。
 
+当前适配版本：Codex CLI `0.177.4`（`bridge/`，根目录 `deploy.sh`）；DeepSeek Harness `0.2.2-rc.5`（`dsh-feishu/`，ACP，Node.js 24.9+，部署入口见该目录 README）。
+
 基座选型背景见 `docs/base-migration-comparison.md`（Claude Code / dsh / codex / pi 横向对比，最终选定 codex：生产级成熟度 + 第三方模型无负优化 + 自带跨会话 memory）。
 
 ## Commands
@@ -29,13 +31,13 @@ bridge.mjs (单 Node.js 进程)
 │     │     per-project 的 model/reasoningEffort/modelProvider/sandbox/approvalPolicy/contextWindow
 │     │     覆盖在此应用（contextWindow 走 thread 级 config.model_context_window）
 │     ├── sendMessage(): turn/start 发送用户消息 → 等待 turn/completed
-│     │     ├── item/agentMessage/delta — 流式增量（飞书打字机卡片）
+│     │     ├── item/agentMessage/delta — 跟踪文本活动，最终答案按最后一个 agentMessage 落卡
 │     │     ├── item/started/completed — 工具生命周期（进度提示）
 │     │     ├── thread/tokenUsage/updated — token 统计（/cost /context）
 │     │     └── 最终文本 = 最后一个 agentMessage item（工具前的过程叙述会被丢弃）
 │     ├── interrupt(): turn/interrupt + 8s 看门狗兜底
-│     ├── 服务端请求（审批/询问）: 全部自动应答，绝不挂起
-│     │     （approvalPolicy=never 下正常不会发生）
+│     ├── 服务端请求: 用户提问经卡片/文字回答，审批和 elicitation 按现有策略应答
+│     │     （权限审批在 approvalPolicy=never 下通常不会产生）
 │     └── stop(): SIGTERM → SIGKILL（5s 超时）；崩溃后下次消息自动重建连接并 resume
 ├── ProjectManager — 管理多个项目的进程生命周期
 │     ├── init() — 按项目实例化 CodexAppServer，恢复会话，注册信号处理
@@ -44,8 +46,8 @@ bridge.mjs (单 Node.js 进程)
 └── FeishuBot (每个项目绑定一个 bot App，群聊与私聊共用连接) — 管理飞书 WebSocket 连接
       ├── createLarkChannel (每个 bot app 一个，SDK 1.66+)
       ├── channel.on({ message, cardAction, ... }) 事件监听
-      ├── channel.stream({ markdown }) 流式回复（打字机效果 + 自动 rollover）
-      └── channel.send 非流式回复（slash 命令等）
+      ├── channel.send + updateCard 交互进度、停止按钮与问题卡片
+      └── 普通卡片最终回复与文字回退，UTF-8 分卡
 ```
 
 ### 沙箱与审批姿态
@@ -59,6 +61,8 @@ bridge.mjs (单 Node.js 进程)
 | `bridge/bridge.mjs` | 核心代码：CodexAppServer, ProjectManager, FeishuBot, 消息路由 |
 | `bridge/conversations.mjs` | 项目与 bot 绑定校验、群聊消息累积与拼接 |
 | `bridge/conversations.test.mjs` | bot 绑定/群聊累积单元测试 |
+| `bridge/interactions.mjs` | 当前回复的停止回调、问题状态、超时与卡片/文字回退 |
+| `bridge/interactions.test.mjs` | 卡片回调、提问答案、过期/取消与文本回退回归 |
 | `bridge/notices.mjs` | 记录 bridge 系统回执消息 ID，跨 bot 排除群背景噪声 |
 | `bridge/notices.test.mjs` | 回执过滤、发送与事件竞态、持久化及缓冲清理测试 |
 | `bridge/bridge.example.json` | 配置模板 |
@@ -76,21 +80,22 @@ bridge.mjs (单 Node.js 进程)
 
 ## Key Patterns
 
-- **app-server 协议**: `codex app-server` 的 JSON-RPC 2.0 stdio 模式。协议基线版本 0.169.0（`EXPECTED_CODEX_VERSION`），codex stable 2-4 天一版，升级后先跑 `--selftest` + 冒烟验证
+- **app-server 协议**: `codex app-server` 的 JSON-RPC 2.0 stdio 模式。协议基线版本 0.177.4（`EXPECTED_CODEX_VERSION`），codex stable 2-4 天一版，升级后先跑 `--selftest` + 冒烟验证
 - **会话持久化**: thread id 即 session；codex rollout 落盘在 本机 Codex Home 的 `sessions/`，bridge 重启后 `thread/resume` 恢复；resume 失败（线程被删等）自动降级为新线程
-- **飞书流式回复**: `channel.stream({ markdown: producer })` 使用飞书原生 streaming card（打字机效果），SDK 自动处理 throttling 和 rollover（超 30KB 自动续接新卡片）
-- **过程卡只显示进度**: 最终结论一次性落卡（飞书流式卡编辑次数上限约 40 次的教训），进度编辑有 PROGRESS_EDIT_CAP，心跳 120s 一次
-- **processAndReply()**: 统一的 Codex→飞书回复函数，优先走 streaming 路径，stream 启动失败时 fallback 到非流式 sendReplyToFeishu()；表格多的结论 / 超长轮次绕过流式卡，另发普通卡片
+- **飞书交互卡片**: `ReplyInteraction` 使用 JSON 2.0 普通卡片，按钮直接位于 `body.elements` 并带 `behaviors` callback；回调按随机回复 ID 与 channel 路由，支持缺少 chatId 的回调，结束后旧按钮失效。
+- **过程卡只显示进度**: 按工具 item ID 记录名称、开始/完成/失败和 MCP 进度，工具调用次数与最近 3 项状态持续显示，最多编辑 16 次，活动不变时 120s 心跳。最终文本一次性落卡，超长结果按 24KB JSON 字符串预算分卡。
+- **processAndReply()**: 普通进度卡带停止按钮，原生用户提问交由 ReplyInteraction 收集答案；最终文本更新普通卡，失败回退文字；媒体仍由 sendReplyToFeishu 发送。
 - **最终文本语义**: 一轮中最后一个 `agentMessage` item 的文本才是结论；工具调用之前的叙述文本在工具开始时丢弃（与历史 AtomCode `_finalText` 语义一致）
 - **忙碌时追加消息**: 优先走 `turn/steer` 并入当前轮次（expectedTurnId 前置条件）；steer 失败（如 compact/review 等不可 steering 轮次、turn id 不匹配）时降级为按会话排队（pendingMessages Map，私聊保留最新一条，群聊合并各批请求），处理完自动 drainQueue；busy 状态在 sendMessage 入口**同步**置位，杜绝并发双 turn
 - **打断机制**: `/interrupt` → `turn/interrupt`，8 秒看门狗兜底强制收尾
-- **服务端请求必应答**: 审批（item/commandExecution/requestApproval 等）、询问（item/tool/requestUserInput）、elicitation 全部自动应答（accept / 空答案 / decline），未知请求回 JSON-RPC error —— 任何情况下不让 turn 挂起
+- **服务端请求生命周期**: `item/tool/requestUserInput` 在飞书选择或文字作答后回传 `{answers: {[questionId]: {answers: [...]}}}`。普通模式提问默认 10 分钟超时提交未答问题为空，`isBlocking=true` 等待显式回答或中断。`serverRequest/resolved`、turn 结束、重置和进程退出清理关联问题。审批仍自动接受，elicitation 返回 decline，未知请求返回 JSON-RPC error。飞书实例协商实验 API 并在线程配置启用 default_mode_request_user_input。
 - **群聊累积与会话隔离**: 群聊普通消息只响应 @ 当前机器人，其他普通消息带发信人/时间/正文逐条落盘到 `~/.codes/bridge-group-messages.json`；@ 时取出背景与当前请求拼接，提交失败恢复。Slash 命令无需 @，收到后直接执行；`/clear` 和 `/reset` 同时清空未发送给 AI 的积累及待处理请求，其他管理命令保留背景。未 @ 的未知 Slash 命令直接转给 Codex并保留积累，带 @ 则一起发送背景。每个群与每个私聊独立 CodexAppServer/thread/队列，首个私聊保留旧 alias/thread；每个 bot 固定绑定一个项目及其目录/默认 Codex 配置，群聊和私聊只是输入输出通道；无需为群聊另配项目条目，每个群聊自动使用 `alias:group:chat_id` 运行时标识。同群多 bot 各自积累并只响应 @ 自己的普通消息，各 bot 建立独立的 WebSocket。AI 忙碌时 @ 请求优先 `turn/steer` 并入当前轮次，失败时合并排队，保留每批背景与请求。
 - **多 bot 初始化**: 每个 feishu.appId 对应独立的 createLarkChannel 实例及 `new Lark.DefaultCache()`。SDK 默认使用进程共享缓存，消息去重键不含 appId，同群多个 bot 会误丢彼此已经处理的消息；不能省略独立 cache。SDK 的 @all 过滤放开，由 bridge 自身决定仅累积或响应。自测包含真实 SDK 归一化/去重入口。
 - **仅私聊项目**: `projects.*.feishu.allowGroupChats=false` 会忽略该项目全部群输入（含 @、Slash 和定时恢复），启动时移除已保存的群会话映射及未发送背景；私聊与其他项目不受影响。未配置时默认允许群聊。
 - **停用群组**: `disabledGroupChats` 为全局停用群 chat ID 数组；对所有 bot 跳过该群的会话恢复、输入与定时恢复，启动时清除对应会话映射和未发送背景。旧进程退出时写回的映射也会在下次启动清理。
 - **群聊回执过滤**: bot 自身消息直接跳过；bridge 命令回执、排队/steer 提示、定时通知和普通文本进度在发送时标记，所有 bot 按同一消息 ID 排除。事件先于发送响应时，仅匹配当前群正在发送的完整回执/文本分片且 sender_type=app；用户引用相同文字及其他 bot 的 AI 回复保留。已登记回执如遗留在群缓冲，启动时清理；不在服务运行中直接改写缓冲文件。
 - **飞书命令**: `/start`, `/stop`, `/reset`, `/interrupt`, `/model`, `/hard`, `/cost`, `/context`, `/compact`, `/status`, `/backup`, `/scheduled`, `/unschedule`, `/help` — 未识别的斜杠命令作为普通消息转发给 Codex
+- **hard 模式**: `/hard` 将当前聊天会话切到 `gpt-6.3-astra` + `high`，下一条消息生效；`/reset` 或停止后 `/start` 恢复项目默认模型与推理强度。
 - **延迟发送**: `/小时-分钟 "要延迟发送的消息"` 定时发给 Codex
 - **immutable config**: 配置在启动时加载，运行时不修改原始对象
 - **备份**: 无每日调度，默认关闭；显式配置 backup.dest 后可通过 /backup 手动打包 .codes，不包含 ~/.codex

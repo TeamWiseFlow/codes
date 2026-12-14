@@ -1,5 +1,10 @@
 # dsh-feishu — 飞书 ⇄ DeepSeek Harness 桥接
 
+当前适配 **DeepSeek Harness `0.2.2-rc.5`**（npm 包
+`@deepseek-ai/dsh@0.2.2-rc.5`），运行需要 **Node.js 24.9+**。
+Codex CLI `0.177.4` 的飞书适配位于 [`bridge/`](../bridge/)，部署方式见
+[仓库 README](../README.md)。
+
 一个 DSH 进程、一个官方 `web` profile，同时提供 **Web UI** 和 **飞书** 两个通道：
 
 ```text

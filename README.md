@@ -1,6 +1,19 @@
-# Codes — 打造你专属的 7*24 小时云端开发牛马（基于 Codex）
+# Codes — 打造你专属的 7*24 小时云端开发牛马（Codex / DeepSeek Harness）
 
-简单说，就是把 OpenAI 开源的 **Codex CLI** 装在云服务器上，然后接入飞书。这样你就可以让它 7*24 为你开发了——你只管通过飞书下达指令，讨论实现方案、出开发计划、最终的开发实现、部署上线……你只需要用手机、飞书对话，懂不懂技术都没所谓。
+简单说，就是把 **Codex CLI** 或 **DeepSeek Harness（DSH）** 装在云服务器上，然后接入飞书。这样你就可以让它 7*24 为你开发了——你只管通过飞书下达指令，讨论实现方案、出开发计划、最终的开发实现、部署上线……你只需要用手机、飞书对话，懂不懂技术都没所谓。
+
+## 支持的基座与版本
+
+当前适配 **Codex CLI 0.177.4** 和 **DeepSeek Harness 0.2.2-rc.5**。两套 bridge
+均支持群聊、任务追加、停止按钮、提问卡片和工具调用进度。
+
+| 基座 | 适配版本 | 代码与协议 | 运行环境 | 部署入口 |
+|------|----------|------------|----------|----------|
+| Codex CLI | `0.177.4` | `bridge/`，`codex app-server` JSON-RPC | Node.js 22+ | 仓库根目录 `./deploy.sh`，用户服务 `codes-feishu-bridge.service` |
+| DeepSeek Harness | `0.2.2-rc.5` | `dsh-feishu/`，ACP + steer 侧车 | Node.js 24.9+ | [DSH 部署说明](dsh-feishu/README.md#部署)，用户服务 `dsh-feishu.service` |
+
+下文介绍 Codex bridge 的配置与部署；DSH 的 Web UI、模型设置和服务部署见
+[dsh-feishu/README.md](dsh-feishu/README.md)。
 
 <img src="docs/codes.png" alt="codes running demo" style="width: 100%;"/>
 
@@ -40,18 +53,32 @@
 ```
 
 - **bridge.mjs** — 单 Node.js 进程，同时服务多个飞书 bot + 多个 Codex 子进程
-- **CodexAppServer** — 每个聊天会话一个 `codex app-server` 子进程，首次请求时启动：`initialize` 握手 → `thread/start`（新会话）或 `thread/resume`（恢复会话）→ `turn/start` 发消息，`item/agentMessage/delta` 流式增量 → 飞书打字机卡片；`turn/interrupt` 打断；所有服务端请求（审批等）自动应答，绝不挂起
+- **CodexAppServer** — 每个聊天会话一个 `codex app-server` 子进程，首次请求时启动：`initialize` 握手 → `thread/start`（新会话）或 `thread/resume`（恢复会话）→ `turn/start` 发消息，`item/started/completed` 更新飞书工具进度；`turn/interrupt` 打断；`item/tool/requestUserInput` 通过卡片或文字收集答案并回传，审批与 elicitation 按现有策略应答
 - **ProjectManager** — 管理项目配置与聊天会话；每个群、每个私聊独立保存 thread、进程、模型切换、用量和队列。每个 bot 固定绑定一个项目，群聊和私聊直接使用该项目配置
 - **本机 Codex** — 继承本机默认配置与 `CODEX_HOME`（通常为 `~/.codex`），不生成或覆盖 Codex 配置。`.codes` 只保存 bridge 配置、飞书凭据、日志和会话映射。
 - **createLarkChannel** — 飞书 SDK 1.66+ 高层 API，封装 WebSocket 连接、消息归一化、流式卡片、卡片交互回调
+
+### 飞书中的任务交互
+
+过程卡显示当前工具名称、工具调用次数和完成状态。点击“停止”会调用当前会话的
+`turn/interrupt`，回复结束后停止按钮会移除。最终结果落到普通卡片，超长结果按 UTF-8
+字节分卡；卡片发送或更新失败会退化为文字。
+
+Codex 调用 `request_user_input` 时，bridge 显示问题和选项。可以点击选项、跳过，
+或直接发送文字回答；群聊文字答案需要 @ 当前机器人。多道问题按顺序显示，多个并行
+提问也会依次呈现。提问期间的答案直接回传原 RPC，其他普通消息仍按现有追加/排队规则处理。
+
+飞书会话通过线程配置启用 `features.default_mode_request_user_input`，并协商实验 API。
+普通模式的未答问题在 10 分钟后按空答案提交，Plan 模式的阻塞问题等待用户回答或中断。
+会话重置、进程退出和 `serverRequest/resolved` 会收尾关联问题，过期按钮会忽略点击。
 
 ### 飞书 SDK 能力
 
 | 能力 | 说明 |
 |------|------|
 | **消息归一化** | SDK 自动将 text/post/interactive/merge_forward 等消息类型归一化为统一格式 |
-| **流式卡片** | CardKit 2.0 + `streaming_mode`，实时推送 Codex 输出到飞书卡片 |
-| **卡片交互** | `cardAction` 回调，支持停止按钮等交互操作 |
+| **进度卡片** | JSON 2.0 普通交互卡片，显示工具名称、次数与完成状态，带停止按钮 |
+| **卡片交互** | `cardAction` 回调支持停止、选项作答和跳过；回调绑定当前回复，旧卡片不会操作后续轮次 |
 | **Reaction v1** | 使用 `im.v1.messageReaction` API（v0 已弃用） |
 | **WS 调优** | `pingTimeout: 3s`，`handshakeTimeoutMs: 8000`，应用层重连事件 |
 | **Bot 身份** | `channel.botIdentity` 自动获取 bot 的 open_id |
@@ -60,12 +87,14 @@
 ## 前置要求
 
 - **Node.js** 22+
-- **@larksuiteoapi/node-sdk** 1.66.0（飞书 SDK，bridge 自带）
-- **Codex CLI** — `npm install -g @openai/codex@0.169.0`（协议基线版本：0.169.0）
+- **@larksuiteoapi/node-sdk** 1.72.0（飞书 SDK，bridge 自带）
+- **Codex CLI** — `npm install -g @openai/codex@0.177.4`（协议基线版本：0.177.4）
 - **本机 Codex 已配置并能正常使用**（登录或模型端点配置均由 Codex 管理）
 - **飞书自建应用** — 需要 App ID + App Secret（详见下方配置步骤）
 
 ## 快速开始
+
+以下步骤使用 Codex CLI `0.177.4`；使用 DSH 请参照上方部署入口。
 
 ### 1. 克隆仓库
 
@@ -73,7 +102,7 @@
 git clone https://github.com/bigbrother666sh/codes.git
 cd codes/bridge
 npm install
-npm install -g @openai/codex
+npm install -g @openai/codex@0.177.4
 ```
 
 ### 2. 创建配置文件
@@ -110,7 +139,7 @@ chmod 600 ~/.codes/secrets/myapp_secret
 
 先在终端确认 `codex` 能正常工作。bridge 使用同一套 Codex 配置、登录、MCP 和记忆设置。
 
-在仓库根目录运行 `./deploy.sh` 可安装 bridge 依赖并启用用户服务；已有 `~/.codes/bridge.json` 会直接复用，不覆盖项目和凭据。脚本不安装或重新配置 Codex，会核对已验证的 0.169.0 版本并在不匹配时提示。
+在仓库根目录运行 `./deploy.sh` 可安装 bridge 依赖并启用用户服务；已有 `~/.codes/bridge.json` 会直接复用，不覆盖项目和凭据。脚本不安装或重新配置 Codex，会核对已验证的 0.177.4 版本并在不匹配时提示。
 
 ### 3. 启动
 
@@ -205,7 +234,7 @@ bridge 不再安排每日备份。仅显式配置 `backup.dest` 后，`/backup` 
 3. 填写应用名称（随意，比如 "My AI Assistant"）
 4. 进入应用 → **添加应用能力** → 选择 **机器人**
 5. 进入 **权限管理**，开通以下权限（推荐照抄，少踩坑）：
-   - `cardkit:card:write` — 发送/更新交互卡片（**streaming 流式回复**必须，否则回退为普通文本）
+   - `cardkit:card:write` — SDK 使用 CardKit 流式卡片时所需权限；消息发送和编辑同时使用下列 IM 权限
    - `im:message` — 获取与发送消息
    - `im:message:send_as_bot` — 以机器人身份发消息（避免 403）
    - `im:message.group_at_msg` — 接收群聊中 @ 机器人的消息
@@ -253,7 +282,7 @@ bridge 不再安排每日备份。仅显式配置 `backup.dest` 后，`/backup` 
 | `/clear [alias]` | 同 `/reset`；群聊中两者都会清空尚未发送给 AI 的积累 |
 | `/interrupt [alias]` | 打断当前正在处理的消息 |
 | `/model [名称] [alias]` | 查看或切换模型（下一条消息生效） |
-| `/hard [alias]` | 切换到 `gpt-6.2-astra` + `high`（下一条消息生效） |
+| `/hard [alias]` | 切换到 `gpt-6.3-astra` + `high`（下一条消息生效） |
 | `/cost [alias]` | 查看 token 用量（累计/上一轮） |
 | `/context [alias]` | 查看上下文窗口占用 |
 | `/compact [alias]` | 压缩会话历史 |
@@ -297,7 +326,7 @@ curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt-get install -y nodejs
 
 # 2. 安装 Codex CLI
-npm install -g @openai/codex@0.169.0
+npm install -g @openai/codex@0.177.4
 
 # 3. 克隆并安装
 git clone https://github.com/bigbrother666sh/codes.git ~/codes

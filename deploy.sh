@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Connect Feishu to an already configured local Codex installation.
 # Usage: ./deploy.sh (run from a local checkout, as your normal user)
+# Tested backend: Codex CLI 0.177.4. For DeepSeek Harness 0.2.2-rc.5,
+# follow dsh-feishu/README.md for the separate deployment entry point.
 set -euo pipefail
 umask 077
 
@@ -11,7 +13,8 @@ done
 node -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)' || {
   echo 'Node.js 22+ is required.' >&2; exit 1;
 }
-EXPECTED_CODEX_VERSION='0.169.0'
+EXPECTED_CODEX_VERSION='0.177.4'
+echo "Deploying the Codex bridge (tested with Codex CLI $EXPECTED_CODEX_VERSION)."
 CODEX_VERSION_OUTPUT="$(codex --version)"
 echo "$CODEX_VERSION_OUTPUT"
 if [[ "$CODEX_VERSION_OUTPUT" =~ ([0-9]+\.[0-9]+\.[0-9]+) ]]; then
