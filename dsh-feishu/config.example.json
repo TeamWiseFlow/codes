@@ -1,4 +1,5 @@
 {
+  "dshBin": "dsh",
   "projects": {
     "linxiaozhu": {
       "cwd": "~/文档/deepseek-harness/default-workspace",
@@ -16,5 +17,7 @@
     }
   },
   "allowedChats": [],
-  "groupRequireMention": true
+  "disabledGroupChats": [],
+  "groupRequireMention": true,
+  "askTimeoutMs": 600000
 }

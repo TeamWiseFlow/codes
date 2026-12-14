@@ -20,6 +20,14 @@ export class BridgeNoticeRegistry {
     if (!messageId || this.ids.has(messageId)) return;
     this.ids.add(messageId);
     while (this.ids.size > this.maxEntries) this.ids.delete(this.ids.values().next().value);
+    this.save();
+  }
+
+  forget(messageId) {
+    if (this.ids.delete(messageId)) this.save();
+  }
+
+  save() {
     // A journal failure must not turn a successful Feishu send into a retry.
     try {
       if (!this.filePath) return;

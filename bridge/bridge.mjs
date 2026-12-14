@@ -21,7 +21,7 @@
  *     └── FeishuBot (one per bot app) — manages Feishu WebSocket connection
  *           ├── createLarkChannel (one per bot app)
  *           ├── channel.on({ message, cardAction, ... })
- *           └── channel.send / channel.stream replies
+ *           └── channel.send / updateCard interactive replies
  *
  * Config: ~/.codes/bridge.json
  * Sessions: ~/.codes/bridge-sessions.json (auto-saved)
@@ -45,6 +45,7 @@ import {
   groupMessageRecord, buildGroupPrompt, GroupMessageBuffer,
 } from './conversations.mjs';
 import { BridgeNoticeRegistry } from './notices.mjs';
+import { ReplyInteraction, button, answerPendingQuestion, handleReplyAction } from './interactions.mjs';
 
 // ─── Console timestamp + rotating-file logging ─────────────────
 // loguru-style size rotation, zero deps, in-process: console.* is redirected
@@ -171,7 +172,7 @@ let DEBUG = process.env.FEISHU_BRIDGE_DEBUG === '1';
 const BRIDGE_VERSION = readBridgeVersion();
 // Protocol-tested codex CLI version. app-server protocol churns fast
 // (stable releases every 2-4 days); a mismatch is a warning, not fatal.
-const EXPECTED_CODEX_VERSION = '0.169.0';
+const EXPECTED_CODEX_VERSION = '0.177.4';
 
 // ─── Helpers ─────────────────────────────────────────────────────
 
@@ -571,7 +572,7 @@ function cleanupTempFile(filePath) {
 // Bridges one Codex CLI `app-server` subprocess (JSON-RPC 2.0 over stdio,
 // newline-delimited JSON) to a Feishu project. One process per conversation.
 //
-// Wire protocol (validated against codex-cli 0.169.0):
+// Wire protocol (validated against codex-cli 0.177.4):
 //   → initialize + initialized          handshake, once per connection
 //   → thread/start | thread/resume      open / continue a thread; the
 //                                       thread id IS the persisted session
@@ -617,6 +618,7 @@ class CodexAppServer {
     approvalPolicy = CODEX_DEFAULT_APPROVAL,
     contextWindow = null,
     extraConfig = null,
+    interactiveUserInput = false,
   }) {
     this._workDir = workDir;
     this._codexPath = codexPath;
@@ -630,6 +632,11 @@ class CodexAppServer {
     this._approvalPolicy = approvalPolicy;
     this._contextWindow = contextWindow; // null = config.toml default
     this._extraConfig = extraConfig || null; // raw codex config keys (snake_case), highest precedence
+    this._interactiveUserInput = interactiveUserInput;
+    this._onUserInput = null;
+    this._userInputRequests = new Map();
+    this._tools = new Map();
+    this._toolRevision = 0;
 
     this._process = null;
     this._initialized = false;    // initialize handshake done for this process
@@ -653,6 +660,8 @@ class CodexAppServer {
     this._hasAssistantText = false;
     this._lastAgentText = null;   // text of the last completed agentMessage item
     this._turnId = null;
+    this._turnStartPending = false;
+    this._earlyTurnCompletions = [];
     this._interrupted = false;
     this._interruptWatchdog = null;
     this._stdoutBuf = '';
@@ -727,7 +736,7 @@ class CodexAppServer {
   async _initialize() {
     const res = await this._send('initialize', {
       clientInfo: { name: 'feishu-codes-bridge', title: 'Feishu Codes Bridge', version: BRIDGE_VERSION },
-      capabilities: {},
+      capabilities: this._interactiveUserInput ? { experimentalApi: true } : {},
     }, CODEX_INIT_TIMEOUT_MS);
     this._notify('initialized');
     this._initialized = true;
@@ -748,7 +757,7 @@ class CodexAppServer {
       ...(this._provider ? { modelProvider: this._provider } : {}),
       ...(this._approvalPolicy ? { approvalPolicy: this._approvalPolicy } : {}),
       ...(this._sandbox ? { sandbox: this._sandbox } : {}),
-      // Free-form config overrides (validated against codex 0.169.0): applied
+      // Free-form config overrides (validated against codex 0.177.4): applied
       // per thread via the `config` object, which codex merges as top-level
       // config overrides (higher precedence than config.toml). The effective
       // usable context window is the configured value minus codex headroom (~95%).
@@ -757,6 +766,7 @@ class CodexAppServer {
           ...(this._contextWindow ? { model_context_window: this._contextWindow } : {}),
           ...(this._extraConfig || {}),
           ...(this._reasoningEffort ? { model_reasoning_effort: this._reasoningEffort } : {}),
+          ...(this._interactiveUserInput ? { 'features.default_mode_request_user_input': true } : {}),
         };
         return Object.keys(config).length ? { config } : {};
       })(),
@@ -795,7 +805,7 @@ class CodexAppServer {
    * @param {{ onStream?: ((accumulated: string) => void) | null }} [opts]
    * @returns {Promise<{text: string, sessionId: string|null, costUsd: number, interrupted?: boolean}>}
    */
-  async sendMessage(text, { onStream = null } = {}) {
+  async sendMessage(text, { onStream = null, onUserInput = null } = {}) {
     if (this._status === 'stopped') throw new Error('CodexAppServer is stopped');
     if (this._status === 'busy') throw new Error('Codex is already processing a message');
 
@@ -806,11 +816,24 @@ class CodexAppServer {
     this._busySince = Date.now();
     this._lastActivity = { type: 'thinking', tool: null, ts: Date.now() };
     this._onStream = onStream;
+    this._onUserInput = onUserInput;
+    this._tools.clear();
+    this._toolRevision = 0;
     this._streamedText = '';
     this._hasAssistantText = false;
     this._lastAgentText = null;
     this._interrupted = false;
     this._lastTurnError = null;
+    this._turnId = null;
+    this._turnStartPending = true;
+    this._earlyTurnCompletions = [];
+    // Notifications may arrive before the turn/start response. Install the
+    // completion handlers before opening the turn so a fast turn cannot be lost.
+    const completed = new Promise((resolve, reject) => {
+      this._pendingResolve = resolve;
+      this._pendingReject = reject;
+    });
+    completed.catch(() => {});
 
     let turn;
     try {
@@ -833,20 +856,28 @@ class CodexAppServer {
         return res.turn;
       });
     } catch (err) {
-      this._status = 'idle';
+      if (this._status !== 'stopped') this._status = 'idle';
       this._busySince = null;
       this._lastActivity = null;
       this._onStream = null;
+      this._onUserInput = null;
+      this._cancelUserInputs('⚡ 任务启动失败，问题已取消');
       this._streamedText = '';
       this._turnId = null;   // never leave a stale turn id behind
+      this._turnStartPending = false;
+      this._earlyTurnCompletions = [];
+      this._clearSendMessagePending();
       throw err;
     }
-    this._turnId = turn.id;
-
-    return new Promise((resolve, reject) => {
-      this._pendingResolve = resolve;
-      this._pendingReject = reject;
-    });
+    this._turnStartPending = false;
+    const earlyCompletions = this._earlyTurnCompletions;
+    this._earlyTurnCompletions = [];
+    if (this._status === 'busy') {
+      this._turnId = turn.id;
+      if (this._interrupted) this.interrupt();
+      for (const completion of earlyCompletions) this._finishTurn(completion);
+    }
+    return completed;
   }
 
   /** Trigger conversation-history compaction for the project's thread. */
@@ -1010,14 +1041,13 @@ class CodexAppServer {
   }
 
   /**
-   * Answer server-initiated requests. The bridge is non-interactive by
-   * design; every request gets an immediate answer so a turn can never hang
-   * waiting on us. With approvalPolicy=never + danger-full-access these
-   * should not normally occur.
+   * User questions are routed to the active Feishu reply. Other request types
+   * retain their unattended responses. Pending questions are cleared with the
+   * owning turn or connection and never outlive it.
    */
   _handleServerRequest(msg) {
     const { id, method, params } = msg;
-    console.warn(`[codex] server request: ${method} (auto-responding)`);
+    console.warn(`[codex] server request: ${method}`);
     switch (method) {
       case 'item/commandExecution/requestApproval':
       case 'item/fileChange/requestApproval':
@@ -1029,8 +1059,7 @@ class CodexAppServer {
         this._replyToServerRequest(id, { scope: 'session', permissions: params?.permissions || {} });
         return;
       case 'item/tool/requestUserInput':
-        // No interactive user available — answer nothing and let the agent adapt.
-        this._replyToServerRequest(id, { answers: {} });
+        this._requestUserInput(id, params);
         return;
       case 'mcpServer/elicitation/request':
         this._replyToServerRequest(id, { action: 'decline', content: null });
@@ -1046,6 +1075,36 @@ class CodexAppServer {
             error: { code: -32601, message: `bridge does not handle ${method}` },
           }) + '\n');
         } catch {}
+    }
+  }
+
+  _requestUserInput(id, params) {
+    if (!this._onUserInput || this._status !== 'busy' || this._interrupted
+      || params?.threadId !== this._sessionId || (this._turnId && params.turnId !== this._turnId)) {
+      this._replyToServerRequest(id, { answers: {} });
+      return;
+    }
+    const proc = this._process;
+    const pending = { cancel: null };
+    this._userInputRequests.set(id, pending);
+    const respond = (answers) => {
+      if (this._userInputRequests.get(id) !== pending) return false;
+      this._userInputRequests.delete(id);
+      if (this._process === proc) this._replyToServerRequest(id, { answers });
+      return true;
+    };
+    try { pending.cancel = this._onUserInput(params, respond); }
+    catch (error) { console.warn('[question] presentation failed:', error.message); respond({}); }
+  }
+
+  _cancelUserInputs(reason, requestId) {
+    const entries = requestId === undefined
+      ? [...this._userInputRequests.entries()].reverse()
+      : [[requestId, this._userInputRequests.get(requestId)]];
+    for (const [id, pending] of entries) {
+      if (!pending) continue;
+      this._userInputRequests.delete(id);
+      pending.cancel?.(reason);
     }
   }
 
@@ -1069,6 +1128,7 @@ class CodexAppServer {
 
       case 'item/completed': {
         const item = params.item || {};
+        if (item.type !== 'agentMessage') this._noteToolActivity(item, true);
         if (item.type === 'agentMessage' && typeof item.text === 'string' && item.text) {
           // Authoritative text for this message item. The LAST agentMessage of
           // the turn is the conclusion; earlier ones are process narration
@@ -1077,6 +1137,24 @@ class CodexAppServer {
         }
         break;
       }
+
+      case 'item/mcpToolCall/progress': {
+        const tool = this._tools.get(params.itemId);
+        if (tool) { tool.detail = String(params.message || '').slice(0, 160); this._toolRevision++; }
+        break;
+      }
+
+      case 'turn/started':
+        if (this._status === 'busy' && params.threadId === this._sessionId) {
+          if (!this._turnId && this._turnStartPending) this._lastAgentText = null;
+          this._turnId = params.turn?.id || this._turnId;
+          if (this._interrupted) this.interrupt();
+        }
+        break;
+
+      case 'serverRequest/resolved':
+        if (params.threadId === this._sessionId) this._cancelUserInputs('⚡ 问题已结束', params.requestId);
+        break;
 
       case 'turn/plan/updated':
         this._lastActivity = { type: 'tool_use', tool: 'plan', ts: Date.now() };
@@ -1121,8 +1199,6 @@ class CodexAppServer {
       // Benign lifecycle noise
       case 'thread/started':
       case 'thread/status/changed':
-      case 'turn/started':
-      case 'serverRequest/resolved':
       case 'account/rateLimits/updated':
       case 'remoteControl/status/changed':
       case 'turn/diff/updated':
@@ -1133,27 +1209,51 @@ class CodexAppServer {
     }
   }
 
-  _noteToolActivity(item) {
+  _noteToolActivity(item, completed = false) {
     const TOOL_LABELS = {
       commandExecution: 'shell',
       fileChange: 'edit',
       mcpToolCall: 'mcp',
+      dynamicToolCall: 'tool',
       webSearch: 'web_search',
       collabToolCall: 'subagent',
+      collabAgentToolCall: 'subagent',
       imageGeneration: 'image_gen',
       imageView: 'image',
+      sleep: 'sleep',
     };
     const label = TOOL_LABELS[item.type];
     if (!label) return;
+    const previous = this._tools.get(item.id);
+    let title = label;
+    if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
+      title = [item.server || item.namespace, item.tool || label].filter(Boolean).join('.');
+    } else if (item.type === 'commandExecution') {
+      title = `shell ${String(item.command || '').replace(/\s+/g, ' ').slice(0, 100)}`;
+    } else if (item.type === 'fileChange') {
+      title = `edit ${(item.changes || []).map((change) => change.path).filter(Boolean).join(', ').slice(0, 100)}`;
+    } else if (item.type === 'collabAgentToolCall') {
+      title = `subagent ${item.tool || ''}`;
+    }
+    this._tools.set(item.id, {
+      ...previous, title, status: item.status || (completed ? 'completed' : 'inProgress'),
+      failed: item.status === 'failed' || item.status === 'declined' || item.success === false
+        || (typeof item.exitCode === 'number' && item.exitCode !== 0),
+    });
+    this._toolRevision++;
     // A tool starting means any prior agent text was process narration, not
     // the conclusion — drop it so the final card shows only the post-tool tail.
-    this._lastAgentText = null;
+    if (!completed) this._lastAgentText = null;
     this._lastActivity = { type: 'tool_use', tool: label, ts: Date.now() };
   }
 
   /** Resolve/reject the pending sendMessage promise at turn end. */
   _finishTurn(turn) {
     if (this._status !== 'busy') return; // stale notification (e.g. compaction)
+    if (turn.id && !this._turnId && this._turnStartPending) {
+      this._earlyTurnCompletions.push(turn);
+      return;
+    }
     // Not our turn (e.g. a /compact compaction turn finishing while a user
     // message is in flight) — must not settle the message's promise.
     if (turn.id && this._turnId && turn.id !== this._turnId) return;
@@ -1168,6 +1268,8 @@ class CodexAppServer {
     const interrupted = this._interrupted || status === 'interrupted';
 
     this._status = 'idle';
+    this._cancelUserInputs(interrupted ? '⚡ 问题已取消' : '⚡ 当前轮次已结束');
+    this._onUserInput = null;
     this._busySince = null;
     this._lastActivity = null;
     this._onStream = null;
@@ -1205,6 +1307,7 @@ class CodexAppServer {
   // ── lifecycle ─────────────────────────────────────────────────
 
   _cleanupProcessState() {
+    this._cancelUserInputs('（连接已重置，问题已取消）');
     this._initialized = false;
     this._threadReady = false;
     this._stdoutBuf = '';
@@ -1220,6 +1323,8 @@ class CodexAppServer {
     if (proc !== this._process) return;
     if (DEBUG) console.log(`[codex] exited code=${code} signal=${signal}`);
     this._process = null;
+    this._cancelUserInputs('（Codex 已断开，问题已取消）');
+    this._onUserInput = null;
     this._initialized = false;
     this._threadReady = false;
     this._onStream = null;
@@ -1258,8 +1363,10 @@ class CodexAppServer {
 
   /** Interrupt the in-flight turn. Returns true if a turn was in progress. */
   interrupt() {
-    if (this._status !== 'busy' || !this._turnId) return false;
+    if (this._status !== 'busy') return false;
     this._interrupted = true;
+    this._cancelUserInputs('⚡ 问题已取消');
+    if (!this._turnId || this._interruptWatchdog) return true;
     this._send('turn/interrupt', {
       threadId: this._sessionId,
       turnId: this._turnId,
@@ -1277,6 +1384,8 @@ class CodexAppServer {
   /** Stop the process and mark as stopped (won't accept new messages). */
   async stop() {
     this._status = 'stopped';
+    this._cancelUserInputs('⚡ 会话已停止，问题已取消');
+    this._onUserInput = null;
     this._onStream = null;
     this._streamedText = '';
     if (this._interruptWatchdog) {
@@ -1311,6 +1420,9 @@ class CodexAppServer {
   /** Re-enable after stop (allow new messages). Thread id is kept. */
   restart() {
     this._status = 'idle';
+    this._turnId = null;
+    this._turnStartPending = false;
+    this._earlyTurnCompletions = [];
     this._pendingResolve = null;
     this._pendingReject = null;
     this._interrupted = false;
@@ -1339,9 +1451,18 @@ class CodexAppServer {
     if (this._status !== 'busy' || !this._busySince) return null;
     const elapsed = formatElapsed(Date.now() - this._busySince);
     const act = this._lastActivity;
+    const tools = [...this._tools.values()];
+    if (tools.length) {
+      const done = tools.filter((tool) => tool.status !== 'inProgress').length;
+      return [
+        `🔧 处理中 · ${elapsed} · 工具调用 ${tools.length} 次 · 已完成 ${done} 次`,
+        ...tools.slice(-3).map((tool) => `${tool.failed ? '❌' : tool.status === 'inProgress' ? '⏳' : '✅'} ${tool.title}${tool.detail ? ` · ${tool.detail}` : ''}`),
+      ].join('\n');
+    }
     if (act?.type === 'tool_use' && act.tool) {
       return `正在处理… ${elapsed} | 工具: ${act.tool}`;
     }
+    if (act?.type === 'text') return `✍️ 正在生成回复… ${elapsed}`;
     return `正在思考… ${elapsed}`;
   }
 }
@@ -1518,6 +1639,7 @@ class ProjectManager {
       approvalPolicy: cx.approvalPolicy || defaults.approvalPolicy,
       contextWindow: cx.contextWindow || defaults.contextWindow,
       extraConfig: { ...defaults.extraConfig, ...cx.extraConfig },
+      interactiveUserInput: true,
     });
     agent._costUsd = Number(saved.costUsd) || 0;
     agent._turnCount = Number(saved.turnCount) || 0;
@@ -2226,15 +2348,7 @@ async function sendText(channel, chatId, text, notice = false) {
 function buildMarkdownCard(text, { showStopButton = false, streaming = false, summary = '' } = {}) {
   const elements = [{ tag: 'markdown', content: text }];
   if (showStopButton) {
-    elements.push({
-      tag: 'action',
-      actions: [{
-        tag: 'button',
-        text: { tag: 'plain_text', content: '⏹ 终止' },
-        type: 'danger',
-        value: { action: 'interrupt' },
-      }],
-    });
+    elements.push(button('⏹ 终止', { action: 'interrupt' }, 'danger'));
   }
   return {
     schema: '2.0',
@@ -2480,7 +2594,7 @@ async function handleSlashCommand(pm, alias, text) {
         '/status             — 查看所有项目状态',
         '/backup             — 立即触发一次备份',
         '/model [名称] [alias] — 查看或切换模型（如 glm-5.2 / qwen3.8-max）',
-        '/hard [alias]       — 切换到 gpt-6.2-astra + high（下次消息生效）',
+        '/hard [alias]       — 切换到 gpt-6.3-astra + high（下次消息生效）',
         '/cost [alias]       — 查看 token 用量',
         '/context [alias]    — 查看上下文窗口占用',
         '/compact [alias]    — 压缩会话历史',
@@ -2631,9 +2745,9 @@ async function handleSlashCommand(pm, alias, text) {
     if (proj.agent.info().status === 'busy') {
       return { text: `项目 ${target} 正在处理消息，请先等待完成或 /interrupt 打断后再切换模型。` };
     }
-    proj.agent._model = 'gpt-6.2-astra';
+    proj.agent._model = 'gpt-6.3-astra';
     proj.agent._reasoningEffort = 'high';
-    return { text: `✅ 项目 ${target} 已切换到 gpt-6.2-astra + high\n下次消息起生效。` };
+    return { text: `✅ 项目 ${target} 已切换到 gpt-6.3-astra + high\n下次消息起生效。` };
   }
 
   if (cmd === '/model') {
@@ -3029,352 +3143,51 @@ async function sendReplyToFeishu(channel, chatId, replyText, replyCtx) {
   }
 }
 
-/**
- * Process a Codex message and stream the reply to Feishu.
- *
- * Uses Feishu's native streaming card (typewriter effect + auto-rollover
- * for content exceeding 30KB). Falls back to non-streaming send
- * (sendReplyToFeishu) if the stream fails to start.
- *
- * @param {CodexAppServer} agent
- * @param {string} text - user message to send to Codex
- * @param {object} channel - LarkChannel instance
- * @param {string} chatId
- * @param {{ incomingMessageId?: string, reactionId?: string|null, canSend?: () => boolean }} replyCtx
- * @returns {Promise<{text:string,sessionId:string,costUsd:number,interrupted?:boolean}|null>}
- */
+/** Process a turn with a callback-capable progress card and native questions. */
 async function processAndReply(agent, text, channel, chatId, replyCtx) {
-  const { incomingMessageId } = replyCtx || {};
-  const sendMessage = (options) => {
-    if (replyCtx?.canSend && !replyCtx.canSend()) throw new Error('会话已重置或停止，本次请求已取消');
-    return agent.sendMessage(text, options);
-  };
-
-  const streamOpts = incomingMessageId ? { replyTo: incomingMessageId } : {};
-  let cardCreated = false;
-  let finalResult = null;
-  // controller ref stashed so we can inspect `streamingFailed` after the
-  // stream completes (the SDK swallows update errors internally and only flips
-  // this flag — see MarkdownStreamControllerImpl.pushContent).
-  let streamController = null;
-  // Lifted into the outer scope so the catch block can fall back to a plain
-  // message if the streaming card never received the final content.
-  let finalDisplayText = null;
-  // Some conclusions bypass the streaming card and ship on a fresh
-  // non-streaming card instead (see below): table-heavy conclusions (Feishu's
-  // streaming element silently drops table content) and long turns (the
-  // streaming element has a hard lifetime — past ~10–47min, content PATCHes
-  // are silently dropped even with heartbeats keeping the card alive).
-  let bypassStreamingCard = false;
-
+  const interaction = new ReplyInteraction({ agent, channel, chatId, ...replyCtx });
+  let result = null;
+  let display = '';
   try {
-    await channel.stream(chatId, {
-      markdown: async (controller) => {
-        cardCreated = true;
-        streamController = controller;
-
-        // Show a "thinking" placeholder immediately so the user sees
-        // the card is being worked on (no blank-slate silence).
-        let hasRealContent = false;
-        controller.setContent('💭 正在思考…').catch(() => {});
-
-        // Process card shows ONLY progress (thinking / tool activity), never
-        // partial answer text. Pushing partial text burned through the Feishu
-        // streaming card edit budget (~50 edits/card) and, when exhausted, the
-        // final setContent failed silently → the conclusion never showed.
-        // Now edits happen only on tool-type transitions (≪ tool call count),
-        // so the budget is plenty for the final setContent at the end.
-        // PROGRESS_EDIT_CAP reserves headroom: stop updating progress after this
-        // many edits so the final setContent always has budget left. Was 30, but
-        // tool-heavy turns (50+ tool calls, lots of type transitions) hit the cap
-        // and combined with heartbeats exhausted the per-card edit budget (~40,
-        // not 50 as once thought) → final conclusion PATCH silently dropped
-        // (Feishu returns 200, doesn't render, streamingFailed stays false).
-        // 15 keeps worst case ≈ 15 progress + 5 heartbeat/10min + 3 overhead
-        // ≈ 23, safely under the limit.
-        const PROGRESS_EDIT_CAP = 15;
-        // Heartbeat: PATCH the card every ~120s for the whole turn so Feishu
-        // never auto-closes the streaming card (it does after 10min of
-        // inactivity). 120s is still far inside the 10min window but halves the
-        // edit-budget pressure vs 60s. Without this, a long thinking/tool phase
-        // silences the card after the progress cap → Feishu auto-closes at 10min
-        // → the final conclusion setContent PATCH hits an already-closed card
-        // (Feishu returns 200 but doesn't render) → silent loss
-        // (streamingFailed stays false).
-        const HEARTBEAT_INTERVAL_MS = 120_000;
-        let progressEditCount = 0;
-        let lastActivityKey = '';
-        const turnStartAt = Date.now();
-        let lastHeartbeatAt = turnStartAt;
-        const progressTimer = setInterval(() => {
-          // Dense progress edits on tool transitions, until the cap or until
-          // real answer text starts. Process card shows ONLY progress, never
-          // partial answer text (pushing partial text burned the ~50-edit/card
-          // budget and left nothing for the final setContent).
-          if (!hasRealContent && progressEditCount < PROGRESS_EDIT_CAP) {
-            const act = agent._lastActivity;
-            if (act) {
-              // Key = activity type + tool name (ignore timestamp)
-              const key = `${act.type}:${act.tool || ''}`;
-              if (key !== lastActivityKey) {
-                lastActivityKey = key;
-                const progress = agent.progressText();
-                if (progress) {
-                  progressEditCount++;
-                  controller.setContent(`💭 ${progress}`).catch(() => {});
-                  lastHeartbeatAt = Date.now();
-                }
-              }
-            }
-          }
-          // Keep-alive heartbeat: PATCH every ~60s for the ENTIRE turn
-          // (regardless of hasRealContent) so Feishu never auto-closes the
-          // streaming card. Critical: the heartbeat must NOT be gated on
-          // !hasRealContent — a model often emits a sentence of text, THEN
-          // runs a long tool phase, THEN produces the final answer. If the
-          // heartbeat stopped once text appeared, the long tool phase would
-          // silence the card → Feishu 10min auto-close → final conclusion
-          // PATCH hits a closed card (200 but not rendered) → silent loss.
-          // 60s is sparse enough that the ~50-edit/card budget lasts ~50min
-          // before rollover kicks in.
-          const now = Date.now();
-          if (now - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
-            lastHeartbeatAt = now;
-            const elapsedMin = Math.max(1, Math.round((now - turnStartAt) / 60000));
-            controller.setContent(`⏳ 仍在处理…（已 ${elapsedMin} 分钟）`).catch(() => {});
-            // Log liveness sparsely: first tick + every 5 min. The PATCH still
-            // fires every 60s (keep-alive), we just don't log each one.
-            if (elapsedMin === 1 || elapsedMin % 5 === 0) {
-              console.warn('[concl] heartbeat min=%d seq=%d', elapsedMin, controller.sequence);
-            }
-          }
-        }, 1500);
-
-        try {
-          finalResult = await sendMessage({
-            // onStream no longer pushes partial text to the card. We only use
-            // it to detect when real answer text starts (vs tool markers) so
-            // we can switch the card to a "generating" marker once. Tool
-            // progress is already handled by progressTimer above.
-            onStream: () => {
-              if (hasRealContent || !agent._hasAssistantText) return;
-              hasRealContent = true;
-              // Note: do NOT clearInterval(progressTimer) here — the heartbeat
-              // must keep running (see comment in progressTimer). hasRealContent
-              // already stops the dense progress edits above.
-              if (progressEditCount < PROGRESS_EDIT_CAP) {
-                progressEditCount++;
-                controller.setContent('✍️ 正在生成回复…').catch(() => {});
-                lastHeartbeatAt = Date.now();
-              }
-            },
-          });
-        } finally {
-          clearInterval(progressTimer);
-        }
-
-        // Final update with clean result text
-        if (finalResult?.interrupted) {
-          finalDisplayText = '⚡ 当前处理已被打断';
-        } else {
-          const rawText = String(finalResult?.text ?? '');
-          const parsed = parseMediaLines(rawText);
-          finalDisplayText = stripMarkdownLocalMediaRefs(parsed.text);
-          if (finalDisplayText.endsWith('NO_REPLY')) {
-            finalDisplayText = finalDisplayText.replace(/\s*NO_REPLY\s*$/g, '').trim();
-          }
-          if (!finalDisplayText.trim()) {
-            const costNote = finalResult?.costUsd > 0 ? ` ($${finalResult.costUsd})` : '';
-            finalDisplayText = `✅ 已执行（无输出）${costNote}`;
-          }
-        }
-        // Table-heavy conclusions blow past Feishu's per-card table limit →
-        // ErrCode 11310 "card table number over limit" → the card stops
-        // rendering mid-content and the user sees only the pre-table half
-        // (the table portion is silently lost). Detect up-front: for
-        // table-heavy conclusions, DON'T put the conclusion on the streaming
-        // card — finalize it to a marker and deliver the conclusion via a
-        // fresh non-streaming card below (which falls back to plain text on
-        // 11310, so the full text always reaches the user).
-        // Feishu's streaming card element silently fails to render markdown
-        // tables (PATCH returns 200 but the table content isn't applied — the
-        // card freezes on the previous marker). Was 2, but even 2 tables trigger
-        // the silent failure (observed 2026-07-03: a 2-table conclusion with
-        // seq=14, well under the edit budget, still didn't render). Any table →
-        // bypass the streaming card and deliver via a fresh non-streaming card
-        // (sendReplyToFeishu renders tables correctly, and falls back to plain
-        // text on 11310 so the full content always reaches the user).
-        const TABLE_LIMIT = 0;
-        const tableCount = (finalDisplayText.match(/\n\|.+\|\n\|[-:| ]+\|/g) || []).length;
-        const tableHeavy = tableCount > TABLE_LIMIT;
-        // Long turns: the streaming card element has a hard lifetime — past
-        // ~10–47min, content PATCHes are silently dropped even with heartbeats
-        // (observed 2026-07-03: a 47-min turn, seq=28, heartbeats firing every
-        // 120s throughout, matches=true, streamingFailed=false — yet the final
-        // conclusion never rendered). 8min is safely under the observed failure
-        // point; for turns past it, finalize the streaming card to a marker and
-        // deliver the conclusion on a fresh non-streaming card below.
-        const LONG_TURN_MS = 8 * 60_000;
-        const turnElapsedMs = Date.now() - turnStartAt;
-        const longTurn = turnElapsedMs > LONG_TURN_MS;
-        bypassStreamingCard = tableHeavy || longTurn;
-
-        // Best-effort final push. The SDK schedules this through its throttle
-        // queue; if the underlying PUT fails (e.g. ECONNRESET, 11310 table
-        // over limit) the SDK may swallow the error and flip `streamingFailed`
-        // — we detect that below and re-deliver via a plain message. If
-        // setContent itself throws, re-deliver immediately here too.
-        try {
-          if (bypassStreamingCard) {
-            console.warn('[concl] bypass streaming card (%s) → deliver via non-stream card; tables=%d elapsedMs=%d',
-              longTurn ? (tableHeavy ? 'long-turn+table-heavy' : 'long-turn') : 'table-heavy',
-              tableCount, turnElapsedMs);
-            await controller.setContent('✅ 完成（见下方）');
-          } else {
-            await controller.setContent(finalDisplayText);
-          }
-        } catch (e) {
-          console.warn('[stream] final setContent threw:', e?.message || String(e));
-          // Card rejected the content (e.g. 11310 table over limit) —
-          // re-deliver the full conclusion as a fresh non-streaming card so
-          // nothing is lost.
-          try {
-            await sendReplyToFeishu(channel, chatId, finalDisplayText, { incomingMessageId });
-          } catch (e2) {
-            console.error('[concl] setContent-throw fallback failed:', e2?.message || String(e2));
-          }
-        }
-      },
-    }, streamOpts);
-
-    // [concl] one concise line per turn with the signals that matter for
-    // diagnosing lost conclusions: did Codex produce text, did the SDK patch
-    // it (seq>0, matches), did a PATCH throw (streamingFailed), did it
-    // rollover or exceed the element limit.
-    if (streamController) {
-      const sc = streamController;
-      const scContent = String(sc.content || '');
-      console.warn(
-        '[concl] turn end: interrupted=%s textLen=%d finalLen=%d seq=%d streamingFailed=%s matches=%s rollovers=%d overLimit=%s',
-        !!finalResult?.interrupted,
-        String(finalResult?.text ?? '').length,
-        (finalDisplayText || '').length,
-        sc.sequence,
-        sc.streamingFailed,
-        scContent === finalDisplayText,
-        sc.rolloverMessageIds?.length,
-        scContent.length > (sc.maxChars || 30000),
-      );
+    await interaction.start();
+    if (replyCtx?.canSend && !replyCtx.canSend()) {
+      await interaction.finish('⚡ 会话已重置或停止，本次请求已取消', true);
+      return null;
     }
-
-    // Stream completed (SDK ran completeTerminal). If the final card update
-    // failed transitively, streamingFailed is now true — re-deliver the
-    // conclusion as a plain message so the user is not left staring at a
-    // stuck "✍️ 正在生成回复…" progress marker.
-    if (streamController?.streamingFailed) {
-      console.warn('[stream] final card update failed (streamingFailed), falling back to plain message');
-      try {
-        await sendReplyToFeishu(channel, chatId, finalDisplayText ?? '', { incomingMessageId });
-      } catch (e) {
-        console.error('[stream] fallback plain message also failed:', e?.message || String(e));
+    result = await agent.sendMessage(text, {
+      onUserInput: (params, respond) => interaction.ask(params, respond),
+    });
+    if (result?.interrupted) {
+      display = '⚡ 当前处理已被打断';
+      await interaction.finish(display, true);
+    } else {
+      const raw = String(result?.text ?? '');
+      const parsed = parseMediaLines(raw);
+      const media = parsed.mediaUrls.length > 0 || extractMarkdownLocalMediaPaths(parsed.text).length > 0;
+      if (media) {
+        await interaction.finish('✅ 完成（见下方）', true);
+        if (!replyCtx?.canSend || replyCtx.canSend()) await sendReplyToFeishu(channel, chatId, raw, replyCtx);
+      } else {
+        display = stripMarkdownLocalMediaRefs(parsed.text).replace(/\s*NO_REPLY\s*$/g, '').trim()
+          || '✅ 已执行（无输出）';
+        await interaction.finish(display);
       }
     }
-
-    // Conclusions that bypassed the streaming card (table-heavy or long-turn)
-    // were finalized to "✅ 完成（见下方）" above. Deliver the real conclusion
-    // now as a fresh non-streaming card — sendReplyToFeishu falls back to plain
-    // text on 11310, so the full content always reaches the user even if the
-    // card can't render the tables.
-    if (bypassStreamingCard) {
-      try {
-        await sendReplyToFeishu(channel, chatId, finalDisplayText ?? '', { incomingMessageId });
-      } catch (e) {
-        console.error('[concl] bypass delivery failed:', e?.message || String(e));
+    console.warn('[concl] turn end: interrupted=%s textLen=%d', !!result?.interrupted, String(result?.text ?? '').length);
+    return result;
+  } catch (error) {
+    console.error('[ERROR] turn reply:', error?.message || String(error));
+    if (result) {
+      if (!replyCtx?.canSend || replyCtx.canSend()) {
+        await sendReplyToFeishu(channel, chatId, display || result.text || '', replyCtx);
       }
+      return result;
     }
-    return finalResult;
-  } catch (e) {
-    if (!cardCreated) {
-      // Stream failed to start — fall back to non-streaming send.
-      // Show a "thinking" placeholder immediately so the user isn't
-      // left staring at silence while Codex processes.
-      console.warn('[WARN] stream failed to start, falling back:', e?.message || String(e));
-      let placeholderMsgId = null;
-
-      // Helper: send/replace the placeholder with updated progress text
-      const updatePlaceholder = async (msgText) => {
-        try {
-          // Delete old placeholder first
-          if (placeholderMsgId) {
-            try { await channel.rawClient.im.v1.message.delete({ path: { message_id: placeholderMsgId } }); } catch {}
-          }
-          const phRes = await sendText(channel, chatId, msgText, true);
-          placeholderMsgId = phRes?.messageId || phRes?.data?.message_id || null;
-        } catch {}
-      };
-
-      await updatePlaceholder('💭 正在思考…');
-
-      // Periodically update placeholder with elapsed time & activity
-      const fallbackTimer = setInterval(async () => {
-        const progress = agent.progressText();
-        if (progress) {
-          await updatePlaceholder(`💭 ${progress}`);
-        }
-      }, 3000);
-
-      try {
-        const result = await sendMessage();
-        clearInterval(fallbackTimer);
-        const replyText = result?.interrupted ? '⚡ 当前处理已被打断' : String(result?.text ?? '');
-        await sendReplyToFeishu(channel, chatId, replyText, { incomingMessageId, notice: Boolean(result?.interrupted) });
-        // Delete the placeholder now that the real reply is sent
-        if (placeholderMsgId) {
-          try { await channel.rawClient.im.v1.message.delete({ path: { message_id: placeholderMsgId } }); } catch {}
-        }
-        return result;
-      } catch (e2) {
-        clearInterval(fallbackTimer);
-        await sendReplyToFeishu(channel, chatId, `（系统出错）${e2?.message || String(e2)}`, { incomingMessageId, notice: true });
-        return null;
-      }
-    }
-    // Stream started but producer failed — SDK already showed error in card.
-    // Don't swallow silently: log it, and if we already computed the final
-    // text, re-deliver it as a plain message so the conclusion survives.
-    console.error('[WARN] stream failed after card creation:', e?.message || String(e));
-    if (finalDisplayText) {
-      try {
-        await sendReplyToFeishu(channel, chatId, finalDisplayText, { incomingMessageId });
-      } catch (e2) {
-        console.error('[stream] post-failure fallback also failed:', e2?.message || String(e2));
-      }
-    }
+    await interaction.finish(`（系统出错）${error?.message || String(error)}`, true).catch(() => {});
+    return null;
+  } finally {
+    interaction.close('⚡ 当前处理已结束');
   }
-
-  // Send media files from the final result (after stream completes)
-  if (finalResult?.text && !finalResult?.interrupted) {
-    const rawText = String(finalResult.text);
-    const parsed = parseMediaLines(rawText);
-    let mediaUrls = parsed.mediaUrls || [];
-    const mdPaths = extractMarkdownLocalMediaPaths(parsed.text);
-    if (mdPaths.length > 0) {
-      for (const pth of mdPaths) {
-        const fp = path.resolve(pth);
-        if (isAllowedOutboundPath(fp)) mediaUrls.push(fp);
-      }
-    }
-    mediaUrls = [...new Set(mediaUrls)].slice(0, 4);
-    for (const u of mediaUrls) {
-      try {
-        await uploadAndSendMedia(channel.rawClient, chatId, u, undefined);
-      } catch (e) {
-        console.error(`[WARN] media send failed after stream: ${e?.message || String(e)}`);
-      }
-    }
-  }
-
-  return finalResult;
 }
 
 async function drainQueue(pm, alias) {
@@ -3526,6 +3339,10 @@ function createNormalizedMessageHandler(pm, projectAlias, channel, thresholdMs) 
       }
 
       const controlCommand = isSlash && isBridgeCommand(text);
+      if (!controlCommand && resources.length === 0 && answerPendingQuestion(proj.agent, text)) {
+        accepted = true;
+        return;
+      }
       // Reserve at receipt time, before sending cards or making RPC calls.
       // Slash commands work without @ and retain background messages.
       // /clear and /reset explicitly clear them; @ AI requests consume them.
@@ -3666,6 +3483,116 @@ async function runSelfTest() {
   // 5) interrupt returns false when not busy
   ok('interrupt when idle', cp.interrupt() === false);
 
+  // Exercise the normal reply path with native app-server requests and a fake
+  // Feishu transport. A response can finish the turn before turn/start returns.
+  const questionWire = [];
+  const questionSends = [];
+  const questionUpdates = [];
+  const questionAgent = new CodexAppServer({ workDir: '/tmp', threadId: 'question-thread', interactiveUserInput: true });
+  questionAgent.start = async () => {};
+  questionAgent._threadReady = true;
+  const questionProc = { exitCode: null, stdin: { write(line) {
+    const frame = JSON.parse(line);
+    questionWire.push(frame);
+    if (frame.id === 'question-request') {
+      questionAgent._onStdoutData(questionProc, JSON.stringify({ method: 'item/completed', params: {
+        item: { type: 'agentMessage', text: '已按你的选择执行' },
+      } }) + '\n');
+      questionAgent._onStdoutData(questionProc, JSON.stringify({ method: 'turn/completed', params: {
+        turn: { id: 'question-turn', status: 'completed' },
+      } }) + '\n');
+    }
+  } } };
+  questionAgent._process = questionProc;
+  questionAgent._send = async () => {
+    questionAgent._onStdoutData(questionProc, JSON.stringify({ id: 'question-request', method: 'item/tool/requestUserInput', params: {
+      threadId: 'question-thread', turnId: 'question-turn', itemId: 'question-tool', isBlocking: false,
+      questions: [{ id: 'choice', header: '选择', question: '使用哪种方案？', options: [{ label: '方案一', description: '按方案一执行' }] }],
+    } }) + '\n');
+    return { turn: { id: 'question-turn' } };
+  };
+  const questionChannel = {
+    bridgeNotices: new BridgeNoticeRegistry(),
+    async send(chatId, input) { questionSends.push(input); return { messageId: `question-card-${questionSends.length}` }; },
+    async updateCard(id, card) { questionUpdates.push({ id, card }); },
+  };
+  const questionTurn = processAndReply(questionAgent, '需要确认的任务', questionChannel, 'question-chat', {});
+  await new Promise((resolve) => setImmediate(resolve));
+  ok('native user input waits for a Feishu answer', questionWire.length === 0 && questionSends.length === 2);
+  const questionButton = questionSends[1].card.body.elements[1];
+  handleReplyAction(questionChannel, { action: { value: questionButton.behaviors[0].value } });
+  const questionResult = await questionTurn;
+  ok('Feishu option answers the original native RPC', JSON.stringify(questionWire[0]) === JSON.stringify({
+    id: 'question-request', result: { answers: { choice: { answers: ['方案一'] } } },
+  }));
+  ok('native question turn renders its final answer', questionResult.text === '已按你的选择执行'
+    && questionUpdates.some(({ card }) => card.body.elements[0].content === '已按你的选择执行'));
+  handleReplyAction(questionChannel, { action: { value: questionButton.behaviors[0].value } });
+  ok('settled question buttons cannot answer a later turn', questionWire.length === 1);
+
+  const earlyAgent = new CodexAppServer({ workDir: '/tmp', threadId: 'early-thread' });
+  earlyAgent.start = async () => {};
+  earlyAgent._threadReady = true;
+  earlyAgent._send = async () => {
+    earlyAgent._handleNotification('turn/completed', { turn: { id: 'older-turn', status: 'completed' } });
+    earlyAgent._handleNotification('item/completed', { item: { type: 'agentMessage', text: '快速完成' } });
+    earlyAgent._handleNotification('turn/completed', { turn: { id: 'early-turn', status: 'completed' } });
+    return { turn: { id: 'early-turn' } };
+  };
+  ok('turn completion before start response is retained', (await earlyAgent.sendMessage('快速任务')).text === '快速完成');
+
+  let releaseEarlyStart;
+  const earlyStartGate = new Promise((resolve) => { releaseEarlyStart = resolve; });
+  const earlyInterrupt = new CodexAppServer({ workDir: '/tmp', threadId: 'interrupt-thread' });
+  earlyInterrupt._turnId = 'stale-turn-before-restart';
+  earlyInterrupt.restart();
+  earlyInterrupt.start = () => earlyStartGate;
+  earlyInterrupt._threadReady = true;
+  const interruptCalls = [];
+  earlyInterrupt._send = async (method) => {
+    interruptCalls.push(method);
+    if (method === 'turn/interrupt') {
+      queueMicrotask(() => earlyInterrupt._handleNotification('turn/completed', {
+        turn: { id: 'interrupt-turn', status: 'interrupted' },
+      }));
+      return {};
+    }
+    earlyInterrupt._handleNotification('turn/started', { threadId: 'interrupt-thread', turn: { id: 'interrupt-turn' } });
+    return { turn: { id: 'interrupt-turn' } };
+  };
+  const interruptedStart = earlyInterrupt.sendMessage('启动期间停止');
+  ok('stop can be requested before the native turn ID arrives', earlyInterrupt.interrupt());
+  releaseEarlyStart();
+  ok('early stop interrupts the admitted turn once', (await interruptedStart).interrupted
+    && interruptCalls.filter((method) => method === 'turn/interrupt').length === 1);
+
+  const toolAgent = new CodexAppServer({ workDir: '/tmp' });
+  toolAgent._status = 'busy';
+  toolAgent._busySince = Date.now();
+  toolAgent._handleNotification('item/agentMessage/delta', { delta: '先执行工具' });
+  toolAgent._handleNotification('item/started', { item: { id: 'tool-one', type: 'commandExecution', command: 'pwd' } });
+  toolAgent._handleNotification('item/completed', { item: { id: 'tool-one', type: 'commandExecution', command: 'pwd', exitCode: 0 } });
+  toolAgent._handleNotification('item/started', { item: { id: 'tool-two', type: 'mcpToolCall', server: 'jina', tool: 'search' } });
+  toolAgent._handleNotification('item/mcpToolCall/progress', { itemId: 'tool-two', message: '检索中' });
+  ok('tool progress retains counts, completion and MCP names after narration',
+    toolAgent.progressText().includes('工具调用 2 次') && toolAgent.progressText().includes('已完成 1 次')
+    && toolAgent.progressText().includes('jina.search') && toolAgent.progressText().includes('检索中'));
+  toolAgent._handleNotification('item/started', { item: { id: 'tool-three', type: 'dynamicToolCall', namespace: 'functions', tool: 'exec' } });
+  toolAgent._handleNotification('item/completed', { item: { id: 'tool-three', type: 'dynamicToolCall', namespace: 'functions', tool: 'exec', status: 'completed', success: false } });
+  ok('0.177 dynamic tools include their namespace and failure status', toolAgent.progressText().includes('❌ functions.exec'));
+
+  const interactiveCalls = [];
+  const interactiveAgent = new CodexAppServer({ workDir: '/tmp', interactiveUserInput: true });
+  interactiveAgent._send = async (method, params) => {
+    interactiveCalls.push({ method, params });
+    return method === 'thread/start' ? { thread: { id: 'interactive-config-thread' } } : {};
+  };
+  await interactiveAgent._initialize();
+  await interactiveAgent._ensureThread();
+  ok('Feishu initialization opts into native question API and default-mode tool',
+    interactiveCalls[0].params.capabilities.experimentalApi === true
+    && interactiveCalls[1].params.config['features.default_mode_request_user_input'] === true);
+
   // Defaults must not override local Codex settings in thread/start or resume.
   const calls = [];
   cp._sessionId = null;
@@ -3708,7 +3635,7 @@ async function runSelfTest() {
   await new Promise((resolve) => setImmediate(resolve));
   const hardParams = profileCalls.find((call) => call.method === 'turn/start')?.params;
   ok('/hard applies Astra and high on next turn',
-    hardParams?.model === 'gpt-6.2-astra' && hardParams?.effort === 'high');
+    hardParams?.model === 'gpt-6.3-astra' && hardParams?.effort === 'high');
   profileAgent._finishTurn({ status: 'completed' });
   await hardTurn;
   await profilePm.resetProject('profile');
@@ -3840,7 +3767,8 @@ async function runSelfTest() {
 
   // 12) buildMarkdownCard with options
   const cardWithStop = buildMarkdownCard('test', { showStopButton: true, streaming: true, summary: 'thinking' });
-  ok('card with stop button', cardWithStop.body.elements.length === 2 && cardWithStop.body.elements[1].tag === 'action');
+  ok('card with stop button', cardWithStop.body.elements.length === 2 && cardWithStop.body.elements[1].tag === 'button'
+    && cardWithStop.body.elements[1].behaviors[0].type === 'callback');
   ok('card streaming mode', cardWithStop.config.streaming_mode === true);
   ok('card summary', cardWithStop.config.summary.content === 'thinking');
 
@@ -3888,15 +3816,11 @@ async function runSelfTest() {
 
   const sends = [];
   const turns = [];
-  const controller = () => ({
-    content: '', sequence: 0, streamingFailed: false, rolloverMessageIds: [], maxChars: 30000,
-    async setContent(value) { this.content = value; this.sequence++; },
-  });
   const fakeChannel = {
     botIdentity: { openId: 'selftest-bot-id' },
     rawClient: {},
-    async send(chatId, input) { sends.push({ chatId, input }); return {}; },
-    async stream(chatId, input) { sends.push({ chatId, stream: true }); await input.markdown(controller()); return {}; },
+    async send(chatId, input) { sends.push({ chatId, input }); return { messageId: `selftest-card-${sends.length}` }; },
+    async updateCard() {},
   };
   for (const conversation of [privateChat, otherPrivate, groupChat, otherGroup, xiaobeiGroup]) {
     conversation.project.agent.sendMessage = async (text) => {
@@ -3947,7 +3871,7 @@ async function runSelfTest() {
   await groupHandler(message('/context'));
   await groupHandler(message('/help'));
   ok('group Slash commands use their existing handlers without @',
-    groupChat.project.agent.info().model === 'gpt-6.2-astra'
+    groupChat.project.agent.info().model === 'gpt-6.3-astra'
     && privateChat.project.agent.info().model === 'relay-model'
     && conversationPm.groupMessages.count(groupChat.alias) === 1);
   await groupHandler(message('/custom-task-without-mention'));
@@ -3975,9 +3899,9 @@ async function runSelfTest() {
   let releaseStream;
   let firstStream = true;
   const streamGate = new Promise((resolve) => { releaseStream = resolve; });
-  const slowChannel = { ...fakeChannel, async stream(chatId, input) {
+  const slowChannel = { ...fakeChannel, async send(chatId, input) {
     if (firstStream) { firstStream = false; await streamGate; }
-    return fakeChannel.stream(chatId, input);
+    return fakeChannel.send(chatId, input);
   } };
   const concurrentHandler = createNormalizedMessageHandler(conversationPm, 'relay', slowChannel, 0);
   const turnCountBefore = turns.length;
@@ -4028,9 +3952,9 @@ async function runSelfTest() {
 
   let releaseCancelledStream;
   const cancelledGate = new Promise((resolve) => { releaseCancelledStream = resolve; });
-  const cancelledChannel = { ...fakeChannel, async stream(chatId, input) {
+  const cancelledChannel = { ...fakeChannel, async send(chatId, input) {
     await cancelledGate;
-    return fakeChannel.stream(chatId, input);
+    return fakeChannel.send(chatId, input);
   } };
   const turnsBeforeReset = turns.length;
   const cancelledRequest = createNormalizedMessageHandler(conversationPm, 'relay', cancelledChannel, 0)(message('重置前的请求', { mentionedBot: true }));
@@ -4044,7 +3968,7 @@ async function runSelfTest() {
   await groupHandler(message('暂停期间的请求', { mentionedBot: true }));
   ok('stopped group retains pending context', conversationPm.groupMessages.count(groupChat.alias) === 1);
   groupChat.project.started = true;
-  const failingChannel = { ...fakeChannel, async stream() { throw new Error('selftest card failure'); } };
+  const failingChannel = { ...fakeChannel, async send() { throw new Error('selftest card failure'); } };
   groupChat.project.agent.sendMessage = async () => { throw new Error('selftest turn failure'); };
   await createNormalizedMessageHandler(conversationPm, 'relay', failingChannel, 0)(message('失败的请求', { mentionedBot: true }));
   ok('failed AI submission restores its group batch', conversationPm.groupMessages.count(groupChat.alias) === 2);
@@ -4165,8 +4089,7 @@ async function runSelfTest() {
   const privateOnlyTurns = [];
   const privateOnlyChannel = {
     ...fakeChannel,
-    async send(chatId, input) { privateOnlySends.push({ chatId, input }); return {}; },
-    async stream(chatId, input) { privateOnlySends.push({ chatId }); await input.markdown(controller()); return {}; },
+    async send(chatId, input) { privateOnlySends.push({ chatId, input }); return { messageId: `private-selftest-${privateOnlySends.length}` }; },
   };
   const privateOnlyHandler = createNormalizedMessageHandler(privateOnlyPm, 'codes', privateOnlyChannel, 0);
   for (const incoming of [message('背景'), message('@ 你', { mentionedBot: true }), message('/clear')]) {
@@ -4269,6 +4192,7 @@ for (const [appId, { alias, project: proj }] of botProjects) {
       void createNormalizedMessageHandler(pm, alias, channel, bridgeConfig.thinkingThresholdMs)(msg);
     },
     cardAction: (evt) => {
+      if (handleReplyAction(channel, evt)) return;
       const conversation = [...pm._projects.entries()].find(([, instance]) =>
         instance.feishuAppId === appId && instance.chatId === evt.chatId);
       if (conversation) handleCardAction(pm, conversation[0], evt);
